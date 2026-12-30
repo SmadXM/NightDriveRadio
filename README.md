@@ -10,16 +10,16 @@ An atmospheric, lightweight Windows music player from a late-night car interior.
 
 [Download the latest release](https://github.com/SmadXM/NightDriveRadio/releases/latest): choose the self-contained MSI installer or the portable ZIP. The installer uses the current user's local Programs folder and creates a Start menu shortcut; uninstall via Windows Settings → Apps. No administrator account or separate .NET runtime should be required, and no startup or audio output is enabled automatically. Builds are unsigned; check SHA256SUMS.txt before installing. The local user settings and music files are separate from installation.
 
-## Build and run (v0.1.5)
+## Build and run (v0.1.6)
 
 Requires the .NET 10 SDK with Windows desktop support. The NuGet dependency NAudio 3.4.0 is pinned (see the package lock and MIT license).
 
 ```powershell
-dotnet build src/NightDriveRadio/NightDriveRadio.csproj -c Release -o releases/0.1.5
-.\PLAY_NIGHT_DRIVE_RADIO_0.1.5.cmd
+dotnet build src/NightDriveRadio/NightDriveRadio.csproj -c Release -o releases/0.1.6
+.\PLAY_NIGHT_DRIVE_RADIO_0.1.6.cmd
 ```
 
-The application starts silent. Add audio files or a direct authorized HTTP(S) radio station, then press Play. Scene presets: rainy city center, dry neon avenue and snowy neighborhood. Weather and ambience are controlled independently. The scenes are original static artwork with lightweight animated 2D layers, not a 3D driving game. Local settings stay on the PC. No external commercial music is included.
+The application starts silent. Add audio files or a direct authorized HTTP(S) radio station, then press Play. Scene presets: rainy city center, dry neon avenue and snowy neighborhood. Weather and ambience are controlled independently. The three original scenes now play silent H.264 MP4 loops with layered 2.5D perspective motion and a stable cockpit. These are source-art animations, not recorded road footage or a 3D driving game. Choose your own local MP4 from the scene menu for a genuine driving video if desired. The video decoder is released in compact/minimized mode and never changes Windows volume. Local settings stay on the PC. No external commercial music is included.
 
 Original generated images and procedural, non-musical environmental WAV loops are bundled. `docs/GenerateAmbience.py` can regenerate those WAV assets (Python + NumPy). The built-in `--probe` uses only the project's own rainfall fixture at zero volume. Live radio compatibility depends on Windows Media Foundation and the user-provided stream.
 
@@ -45,3 +45,7 @@ Ten real EQ bands (31 Hz to 16 kHz, ±6 dB), presets, saved gains, independent p
 Shuffle, repeat off/all/one, and a session-only 15/30/60/90 minute sleep timer. The timer pauses the player and turns off its ambience, not the computer. Internet stations are opened only by explicit selection; random/local playback never contacts them automatically. [Installer build instructions](installer/README.md).
 
 ![Sleep timer](docs/screenshots/sleep-r5.png)
+
+## Moving scenes and branding
+
+Original seven-size Windows icon, matching in-app icon and MSI shortcut / Installed Apps branding. The bundled 14-second rain, dry city and snow loops use independently moving scene layers, perspective projection, and a quiet editorial dissolve; no commercial footage or sound tracks. **Своё видео…** in the scene menu lets you explicitly select a local MP4 for this session; it is always muted and the path is not saved. **Вернуть маршрут** restores the built-in loop. The video toggle keeps the static artwork available for reduced motion. [Motion reproduction and provenance](docs/MOTION_R6.md).

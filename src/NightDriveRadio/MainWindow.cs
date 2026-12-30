@@ -65,6 +65,12 @@ public sealed class MainWindow : Window
     private Grid _root=null!,_scene=null!;
     private RainOverlay _rain=null!;
     private Image _sceneImage=null!;
+    private VideoBackdrop _video=null!;
+    private Button _motionButton=null!,_customVideoButton=null!,_returnRouteButton=null!;
+    private string? _explicitLocalVideo; // Session only; never saved.
+    // Session-local switch: reduced-motion preference needs no settings
+    // migration, and animation can be stopped instantly without pausing music.
+    private bool _motionRequested=true,_closing;
     private SceneChoice _currentScene=Scenes[0];
     private readonly Dictionary<string,Button> _sceneOptions=new(StringComparer.Ordinal);
     private Popup _scenePopup=null!,_mixPopup=null!;
@@ -96,6 +102,13 @@ public sealed class MainWindow : Window
     {
         _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;_previewCompact=preview&&previewCompact;_previewEqualizer=preview&&previewEqualizer;_previewSleep=preview&&previewSleep;
         Title="Night Drive Radio · ночной эфир";
+        try
+        {
+            Icon=BitmapFrame.Create(new Uri("pack://application:,,,/assets/app.ico",UriKind.Absolute),
+                BitmapCreateOptions.None,BitmapCacheOption.OnLoad);
+        }
+        catch (Exception ex) when (ex is IOException or UriFormatException or
+            NotSupportedException or InvalidOperationException) { /* Default shell icon if resource is absent. */ }
         FontFamily=new FontFamily("Segoe UI"); FontSize=13; Foreground=TextInk; Background=Back;
         SnapsToDevicePixels=true; UseLayoutRounding=true;
         WindowStartupLocation=WindowStartupLocation.CenterScreen; MinWidth=800; MinHeight=480;
@@ -133,8 +146,10 @@ public sealed class MainWindow : Window
         _eqOpen=_previewEqualizer&&!_previewSleep;_sleepOpen=_previewSleep;
         ApplyCompact(preview?_previewCompact:_loaded.Compact,initial:true);
         RefreshTransport();
-        Loaded+=(_,_)=>{if(!_preview)_clock.Start();};
-        Closed+=(_,_)=>{_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;_clock.Stop();_saveTimer.Stop();if(_dirty&&!_preview)SaveSettings(false);_audio.Dispose();_ambience.Dispose();};
+        Loaded+=(_,_)=>{if(!_preview)_clock.Start();SyncVideoPlayback();};
+        StateChanged+=(_,_)=>SyncVideoPlayback();
+        IsVisibleChanged+=(_,_)=>SyncVideoPlayback();
+        Closed+=(_,_)=>{_closing=true;_video.Dispose();_rain.MotionEnabled=false;_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;_clock.Stop();_saveTimer.Stop();if(_dirty&&!_preview)SaveSettings(false);_audio.Dispose();_ambience.Dispose();};
         PreviewKeyDown+=OnKeyDown;
     }
 
@@ -154,10 +169,13 @@ public sealed class MainWindow : Window
         }
         _sceneImage=new Image{Source=bitmap,Stretch=Stretch.Fill};
         art.Children.Add(_sceneImage);
+        _video=new VideoBackdrop();
+        _video.StateChanged+=ApplyVideoPresentation;
+        art.Children.Add(_video);
         bool restored=!_preview&&string.Equals(_currentScene.Id,_loaded.SceneId,StringComparison.Ordinal);
         double initialPrecipitation=_currentScene.IsDry?0:restored?Clamp01(_loaded.RainIntensity,_currentScene.Precipitation):_currentScene.Precipitation;
         _rain=new RainOverlay{RainIntensity=initialPrecipitation,SnowMode=_currentScene.Snow,
-            TrafficIntensity=_currentScene.Traffic,WindshieldBottom=_currentScene.GlassBottom,WindshieldLeftBottom=_currentScene.GlassLeft,Wipers=restored&&!_currentScene.IsDry&&_loaded.Wipers,MotionEnabled=!_preview};
+            TrafficIntensity=_currentScene.Traffic,WindshieldBottom=_currentScene.GlassBottom,WindshieldLeftBottom=_currentScene.GlassLeft,Wipers=restored&&!_currentScene.IsDry&&_loaded.Wipers,MotionEnabled=false};
         _lastRain=initialPrecipitation>.01?initialPrecipitation:Math.Max(.15,_currentScene.Precipitation);
         ApplySoundMix();
         art.Children.Add(_rain);
@@ -196,6 +214,10 @@ public sealed class MainWindow : Window
         _sceneButton.Padding=new Thickness(9,4,9,4);_sceneButton.Margin=new Thickness(0,0,5,0);
         _brandSub=_sceneButton;actions.Children.Add(_brandSub);
         _scenePopup=BuildScenePopup();
+        _motionButton=Btn("Кадр",ToggleVideo,"Движущийся видеомаршрут / статичный кадр. Видео всегда без звука.");
+        _motionButton.Margin=new Thickness(0,0,5,0);
+        _motionButton.Padding=new Thickness(8,4,8,4);
+        actions.Children.Add(_motionButton);
         _mixButton=Btn("Атмосфера ▾",()=>{if(_preview)return;_scenePopup.IsOpen=false;_mixPopup.IsOpen=true;},"Осадки, дворники и микшер окружения");
         _mixButton.Margin=new Thickness(0,0,5,0);actions.Children.Add(_mixButton);
         _mixPopup=BuildMixPopup();
@@ -220,6 +242,13 @@ public sealed class MainWindow : Window
             content.Children.Add(option);_sceneOptions.Add(choice.Id,option);
             var description=Txt(choice.Description,11,Dim);description.Margin=new Thickness(5,3,0,0);content.Children.Add(description);
         }
+        var divider=new Border{Height=1,Background=Edge,Margin=new Thickness(0,12,0,9)};
+        content.Children.Add(divider);
+        _customVideoButton=Btn("Своё видео…",SelectLocalVideo,"Выбрать локальный MP4 без звука; только на этот сеанс");
+        _customVideoButton.HorizontalAlignment=HorizontalAlignment.Stretch;content.Children.Add(_customVideoButton);
+        _returnRouteButton=Btn("Вернуть маршрут",ReturnRoute,"Убрать своё видео, вернуться к штатному маршруту");
+        _returnRouteButton.HorizontalAlignment=HorizontalAlignment.Stretch;_returnRouteButton.Margin=new Thickness(0,7,0,0);
+        _returnRouteButton.Visibility=Visibility.Collapsed;content.Children.Add(_returnRouteButton);
         return MakePopup(_sceneButton,content);
     }
     private Popup BuildMixPopup()
@@ -228,12 +257,12 @@ public sealed class MainWindow : Window
         content.Children.Add(Txt("ПОГОДА / ЗВУК",11,Gold,FontWeights.Bold));
         var weather=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,9,0,7)};
         _rainButton=Btn("Дождь",ToggleRain,"Включить или выключить осадки");weather.Children.Add(_rainButton);
-        _wiperButton=Btn("Дворники",()=>{if(_currentScene.IsDry)return;_rain.Wipers=!_rain.Wipers;MarkDirty();RefreshTransport();},"Переключить дворники");
+        _wiperButton=Btn("Дворники",()=>{if(_currentScene.IsDry||_video.IsPlaying)return;_rain.Wipers=!_rain.Wipers;MarkDirty();RefreshTransport();},"Переключить дворники");
         _wiperButton.Margin=new Thickness(6,0,0,0);weather.Children.Add(_wiperButton);content.Children.Add(weather);
         _precipLabel=Txt("",12,Dim);content.Children.Add(_precipLabel);
         _rainAmount=SliderControl(0,1,_rain.RainIntensity,"Интенсивность осадков");
         _rainAmount.Margin=new Thickness(1,2,1,7);
-        _rainAmount.ValueChanged+=(_,e)=>{if(_syncing||_currentScene.IsDry)return;_rain.RainIntensity=e.NewValue;if(e.NewValue>.01)_lastRain=e.NewValue;ApplySoundMix();MarkDirty();RefreshTransport();};
+        _rainAmount.ValueChanged+=(_,e)=>{if(_syncing||_currentScene.IsDry||_video.IsPlaying)return;_rain.RainIntensity=e.NewValue;if(e.NewValue>.01)_lastRain=e.NewValue;ApplySoundMix();MarkDirty();RefreshTransport();};
         content.Children.Add(_rainAmount);
         content.Children.Add(new Border{Height=1,Background=Edge,Margin=new Thickness(0,5,0,11)});
         content.Children.Add(Txt("ЗВУК ОКРУЖЕНИЯ",11,Gold,FontWeights.Bold));
@@ -992,15 +1021,37 @@ public sealed class MainWindow : Window
         if(_preview)return;
         var chosen=FindScene(id);
         if(chosen is null)return;
-        if(chosen.Id==_currentScene.Id&&_sceneImage.Source!=null){_scenePopup.IsOpen=false;return;}
+        if(chosen.Id==_currentScene.Id&&_sceneImage.Source!=null){ReturnRoute();return;}
         var art=LoadCockpit(chosen);
         if(art is null){SetNotice("Локация пока недоступна · изображение не найдено");_scenePopup.IsOpen=false;return;}
-        _sceneImage.Source=art;_currentScene=chosen;
+        _explicitLocalVideo=null;_sceneImage.Source=art;_currentScene=chosen;
         _rain.SnowMode=chosen.Snow;_rain.TrafficIntensity=chosen.Traffic;_rain.WindshieldBottom=chosen.GlassBottom;_rain.WindshieldLeftBottom=chosen.GlassLeft;
         _rain.RainIntensity=chosen.Precipitation;_rain.Wipers=false;
         _lastRain=Math.Max(.15,chosen.Precipitation);
         ApplySoundMix();_scenePopup.IsOpen=false;
-        MarkDirty();SetNotice($"Локация: {chosen.Title}");RefreshTransport();
+        SyncVideoPlayback();MarkDirty();SetNotice($"Локация: {chosen.Title}");RefreshTransport();
+    }
+    private void SelectLocalVideo()
+    {
+        if(_preview||_closing)return;
+        _scenePopup.IsOpen=false;
+        var dialog=new OpenFileDialog{Title="Выбрать своё видео",Multiselect=false,CheckFileExists=true,
+            CheckPathExists=true,Filter="Видео MP4 (*.mp4)|*.mp4",DefaultExt=".mp4",AddToRecent=false,RestoreDirectory=true};
+        if(dialog.ShowDialog(this)!=true)return;
+        _explicitLocalVideo=dialog.FileName;
+        _motionRequested=true;
+        _video.UpdateScene(_currentScene.Id,false);
+        SyncVideoPlayback();RefreshTransport();
+        SetNotice("Своё видео · без звука · только на этот сеанс");
+    }
+    private void ReturnRoute()
+    {
+        if(_preview||_closing)return;
+        _scenePopup.IsOpen=false;
+        if(_explicitLocalVideo is null)return;
+        _explicitLocalVideo=null;
+        SyncVideoPlayback();RefreshTransport();
+        SetNotice($"Локация: {_currentScene.Title}");
     }
     private void ApplySoundMix()
     {
@@ -1011,20 +1062,77 @@ public sealed class MainWindow : Window
     }
     private void ToggleRain()
     {
-        if(_currentScene.IsDry)return;
+        if(_currentScene.IsDry||_video.IsPlaying)return;
         if(_rain.RainIntensity>.01){_lastRain=_rain.RainIntensity;_rain.RainIntensity=0;}
         else _rain.RainIntensity=Math.Clamp(_lastRain,.15,1);
         ApplySoundMix();MarkDirty();RefreshTransport();
     }
+    private void SyncVideoPlayback()
+    {
+        if(_video is null||_rain is null||_closing)return;
+        // A preview never opens or decodes video: it is a deterministic static
+        // fallback, and its status explicitly distinguishes it from live playback.
+        bool active=!_preview&&_motionRequested&&IsLoaded&&IsVisible&&
+            WindowState!=WindowState.Minimized&&!_compact;
+        _video.UpdateScene(_currentScene.Id,active,_explicitLocalVideo);
+        ApplyVideoPresentation();
+    }
+    private void ToggleVideo()
+    {
+        if(_preview||_closing||_compact)return;
+        _motionRequested=!_motionRequested;
+        SyncVideoPlayback();
+        RefreshTransport();
+    }
+    private void ApplyVideoPresentation()
+    {
+        if(_closing||_rain is null||_video is null)return;
+        bool playing=_video.IsPlaying;
+        bool onScreen=!_preview&&IsLoaded&&IsVisible&&WindowState!=WindowState.Minimized&&!_compact;
+        // The real footage already has its own lighting, traffic and weather.
+        // Never paint animated artificial windshield effects over it.
+        _rain.Visibility=playing?Visibility.Collapsed:Visibility.Visible;
+        _rain.MotionEnabled=onScreen&&_motionRequested&&!playing;
+        if(_motionButton is null)return;
+        _motionButton.Content=_preview?"Кадр · просмотр":!_motionRequested?"Кадр":_video.State switch
+        {
+            VideoBackdrop.PlaybackState.Loading=>"Видео · …",
+            VideoBackdrop.PlaybackState.Playing=>"Видео · цикл",
+            VideoBackdrop.PlaybackState.Missing=>_explicitLocalVideo is null?"Фото · нет видео":"Фото · недоступно",
+            VideoBackdrop.PlaybackState.Failed=>"Фото · сбой",
+            _=>"Фото"
+        };
+        _motionButton.ToolTip=_preview?"Статичный кадр предпросмотра; видеодекодер не запущен."
+            :!_motionRequested?"Статичный режим: видео и анимация остановлены. Нажми, чтобы включить движение."
+            :_video.State switch
+            {
+                VideoBackdrop.PlaybackState.Playing=>"Локальный видеомаршрут без звука, повторяется по кругу. Нажми, чтобы остановить движение.",
+                VideoBackdrop.PlaybackState.Missing=>_explicitLocalVideo is not null?"Выбранное видео недоступно или не является обычным локальным MP4. Выбери другое видео или верни маршрут.":"Для этого маршрута нет локального видеоклипа; показана иллюстрация с атмосферной анимацией. Нажми, чтобы остановить движение.",
+                VideoBackdrop.PlaybackState.Failed=>"Видеоклип не декодируется; показана иллюстрация с атмосферной анимацией. Отключи и снова включи движение, чтобы повторить попытку.",
+                _=>"Подготовка локального видео. Нажми, чтобы остановить движение."
+            };
+        Active(_motionButton,playing);
+        if(_rainButton is not null)
+        {
+            bool oldSync=_syncing;
+            _syncing=true;
+            try { RefreshAtmosphere(); }
+            finally { _syncing=oldSync; }
+        }
+    }
     private void RefreshAtmosphere()
     {
-        bool enabled=!_currentScene.IsDry;
-        _sceneButton.Content=_currentScene.Title+" ▾";
-        foreach(var option in _sceneOptions)Active(option.Value,option.Key==_currentScene.Id);
+        bool bakedVideo=_video.IsPlaying;
+        bool enabled=!_currentScene.IsDry&&!bakedVideo;
+        bool ownVideo=_explicitLocalVideo is not null;
+        _sceneButton.Content=ownVideo?"Своё видео ▾":_currentScene.Title+" ▾";
+        _returnRouteButton.Visibility=ownVideo?Visibility.Visible:Visibility.Collapsed;
+        Active(_customVideoButton,ownVideo);
+        foreach(var option in _sceneOptions)Active(option.Value,!ownVideo&&option.Key==_currentScene.Id);
         if(!_rainAmount.IsMouseCaptureWithin)_rainAmount.Value=_rain.RainIntensity;
         _rainButton.IsEnabled=enabled;_wiperButton.IsEnabled=enabled;_rainAmount.IsEnabled=enabled;
         _rainButton.Content=_currentScene.IsDry?"Сухо":_rain.RainIntensity>.01?(_currentScene.Snow?"Снег":"Дождь"):"Без осадков";
-        _precipLabel.Text=_currentScene.IsDry?"Сухой проспект · без осадков":$"Интенсивность · {_rain.RainIntensity*100:0}%";
+        _precipLabel.Text=bakedVideo?"Погода в видеоклипе уже записана.":_currentScene.IsDry?"Сухой проспект · без осадков":$"Интенсивность · {_rain.RainIntensity*100:0}%";
         Active(_rainButton,_rain.RainIntensity>.01);Active(_wiperButton,_rain.Wipers);
         if(!_rainSound.IsMouseCaptureWithin)_rainSound.Value=_rainSoundVolume;
         if(!_trafficSound.IsMouseCaptureWithin)_trafficSound.Value=_trafficVolume;
@@ -1043,8 +1151,10 @@ public sealed class MainWindow : Window
             MinWidth=690;MinHeight=245;Width=790;Height=270;_playlistOpen=false;_eqOpen=false;_sleepOpen=false;
         }
         else if(!initial){MinWidth=800;MinHeight=480;Width=Math.Max(MinWidth,_fullWidth);Height=Math.Max(MinHeight,_fullHeight);if(_restoreMax)WindowState=WindowState.Maximized;}
-        _compact=compact;_scene.Visibility=compact?Visibility.Collapsed:Visibility.Visible;_rain.MotionEnabled=!compact&&!_preview;
+        _compact=compact;_scene.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
         _brandSub.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
+        _motionButton.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
+        SyncVideoPlayback();
         _scenePopup.IsOpen=false;_mixPopup.IsOpen=false;
         _root.Background=compact?Gradient("#252628","#101112",90):Back;
         RefreshPlaylistVisibility();RefreshEqualizerVisibility();RefreshSleepVisibility();if(!initial)MarkDirty();RefreshTransport();

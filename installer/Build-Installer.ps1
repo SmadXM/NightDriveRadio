@@ -115,7 +115,7 @@ foreach ($file in Get-ChildItem -LiteralPath $Source -Recurse -File -Force) {
         Copy-Safe $file.FullName (Join-Path $StageSource $rel)
     }
 }
-foreach ($asset in @('cockpit.png','cockpit-dry.png','cockpit-snow.png','rain.wav','traffic.wav')) {
+foreach ($asset in @('cockpit.png','cockpit-dry.png','cockpit-snow.png','rain.wav','traffic.wav','app.ico','drive-rain.mp4','drive-dry.mp4','drive-snow.mp4')) {
     Copy-Safe (Join-Path (Join-Path $Root 'assets') $asset) (Join-Path (Join-Path $StageRoot 'assets') $asset)
 }
 Require-File $StageProject
@@ -293,9 +293,11 @@ $PayloadWxs = Join-Path $Run 'Payload.wxs'
 Write-Utf8 $PayloadWxs ($lines -join "`n")
 $Msi = Join-Path $Run "NightDriveRadio-v$version-win-x64.msi"
 $AppFileId = StableId 'F' "$AppName.exe"
+$AppIconSource = Join-Path $StageRoot 'assets/app.ico'
+Require-File $AppIconSource
 $WixObj = Join-Path $Run 'wixobj'
 [void][IO.Directory]::CreateDirectory($WixObj)
-Run-Checked $WixPath @('build','-arch','x64','-d',"ProductVersion=$version",'-d',"AppFileId=$AppFileId",
+Run-Checked $WixPath @('build','-arch','x64','-d',"ProductVersion=$version",'-d',"AppFileId=$AppFileId",'-d',"AppIconSource=$AppIconSource",
     '-pdbtype','none','-intermediateFolder',$WixObj,'-out',$Msi,(Join-Path $PSScriptRoot 'Package.wxs'),$PayloadWxs)
 Require-File $Msi
 $msiHash = (Get-FileHash -LiteralPath $Msi -Algorithm SHA256).Hash

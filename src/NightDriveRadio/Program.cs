@@ -13,6 +13,8 @@ internal static class Program
     {
         if (args.Length == 2 && string.Equals(args[0], "--probe", StringComparison.OrdinalIgnoreCase))
             return RadioProbe.Run(args[1]);
+        if (args.Length == 2 && string.Equals(args[0], "--video-probe", StringComparison.OrdinalIgnoreCase))
+            return VideoProbe.Run(args[1]);
         if (args.Length == 2 && string.Equals(args[0], "--queue-probe", StringComparison.OrdinalIgnoreCase))
             return QueueProbe.Run(args[1]);
         if (args.Length != 0)
