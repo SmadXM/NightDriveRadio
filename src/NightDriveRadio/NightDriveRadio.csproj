@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>NightDriveRadio</RootNamespace>
+    <AssemblyName>NightDriveRadio</AssemblyName>
+    <StartupObject>NightDriveRadio.Program</StartupObject>
+    <Version>0.1.1</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="..\..\assets\cockpit.png"
+          Link="assets\cockpit.png"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest"
+          Condition="Exists('..\..\assets\cockpit.png')" />
+    <None Include="..\..\assets\cockpit-dry.png;..\..\assets\cockpit-snow.png"
+          Link="assets\%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\assets\rain.wav;..\..\assets\traffic.wav"
+          Link="assets\%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
+

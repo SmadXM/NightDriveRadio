@@ -1,0 +1,18 @@
+# Local products, development scratch, user data
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+releases/
+artifacts/
+Work/
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+settings.json
+city.json
+*.pfx
+*.pem
