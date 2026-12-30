@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace NightDriveRadio;
 
@@ -11,17 +12,25 @@ public sealed record RadioTrack(string Title, string Source, bool IsStream = fal
 
 /// <summary>
 /// UI-thread transport for user-selected local recordings and expressly chosen direct HTTP(S) streams.
-/// Adding/restoring sources is metadata-only: a MediaPlayer is opened only on explicit playback.
+/// Adding/restoring sources is metadata-only. Explicit local playback uses the
+/// shared-WASAPI DSP session; explicitly chosen streams remain on WPF MediaPlayer.
 /// </summary>
 public sealed class AudioController : IDisposable
 {
     private const int MaxLocalFiles = 500;
     private const int MaxStations = 100;
     private const int MaxTitleLength = 120;
+    private const int EqualizerBandCount = 10;
 
     private readonly List<RadioTrack> _tracks = new();
     private readonly IReadOnlyList<RadioTrack> _readOnlyTracks;
+    private readonly Dispatcher _dispatcher;
+    private readonly double[] _equalizerGains = new double[EqualizerBandCount];
     private MediaPlayer? _player;
+    private LocalAudioSession? _local;
+    private RadioTrack? _localTrack;
+    private EventHandler? _localEndedHandler;
+    private Action<string>? _localFailedHandler;
     private int _currentIndex = -1;
     private bool _playing;
     private bool _opened;
@@ -29,7 +38,11 @@ public sealed class AudioController : IDisposable
     private double _volume = 0.75;
     private string _status = "Добавь музыку или свою радиостанцию";
 
-    public AudioController() => _readOnlyTracks = _tracks.AsReadOnly();
+    public AudioController()
+    {
+        _readOnlyTracks = _tracks.AsReadOnly();
+        _dispatcher = Dispatcher.CurrentDispatcher;
+    }
 
     public IReadOnlyList<RadioTrack> Tracks => _readOnlyTracks;
     public int CurrentIndex => _currentIndex;
@@ -39,6 +52,40 @@ public sealed class AudioController : IDisposable
     public string Status => _status;
     public event EventHandler? Changed;
 
+    /// <summary>EQ and analysis belong only to an explicitly opened local DSP session.</summary>
+    public bool EqAvailable => !_disposed && _local is not null;
+    public double[] Spectrum => EqAvailable && _local is { } local ? local.Spectrum : [];
+    public double Peak => EqAvailable && _local is { } local ? local.Peak : 0;
+
+    public void SetEqualizerGains(double[] gains)
+    {
+        if (_disposed || gains is null || gains.Length != EqualizerBandCount) return;
+        var normalized = new double[EqualizerBandCount];
+        bool changed = false;
+        for (int i = 0; i < EqualizerBandCount; i++)
+        {
+            double value = double.IsFinite(gains[i]) ? Math.Clamp(gains[i], -6.0, 6.0) : 0;
+            normalized[i] = value;
+            changed |= Math.Abs(value - _equalizerGains[i]) > 0.0001;
+        }
+        if (!changed) return;
+
+        if (_local is { } local)
+        {
+            try { local.SetGains(normalized); }
+            catch (Exception)
+            {
+                _status = "Не удалось применить эквалайзер";
+                Notify();
+                return;
+            }
+        }
+        // Keep the requested settings for the next local track. Streams do not
+        // feed or simulate the local DSP; changing gains never starts playback.
+        Array.Copy(normalized, _equalizerGains, EqualizerBandCount);
+        Notify();
+    }
+
     public double Volume
     {
         get => _volume;
@@ -46,8 +93,9 @@ public sealed class AudioController : IDisposable
         {
             if (_disposed || !double.IsFinite(value)) return;
             var next = Math.Clamp(value, 0, 1);
-            if (Math.Abs(next - _volume) < 0.0001) return;
+            if (next == _volume || (next > 0 && _volume > 0 && Math.Abs(next - _volume) < 0.0001)) return;
             _volume = next;
+            if (_local is { } local) local.Volume = next;
             if (_player is { } p)
             {
                 try { p.Volume = next; }
@@ -61,6 +109,7 @@ public sealed class AudioController : IDisposable
     {
         get
         {
+            if (_local is { } local) return local.Position;
             if (!_opened || _player is not { } p) return TimeSpan.Zero;
             try
             {
@@ -75,6 +124,7 @@ public sealed class AudioController : IDisposable
     {
         get
         {
+            if (_local is { } local) return local.Duration;
             if (!_opened || _player is not { } p) return TimeSpan.Zero;
             try
             {
@@ -326,18 +376,22 @@ public sealed class AudioController : IDisposable
 
     public void Seek(double fraction)
     {
-        if (_disposed || !double.IsFinite(fraction) || _player is not { } p || !_opened) return;
-        // A live station is not a timeline, even if a decoder happens to report an estimate.
-        if (Current?.IsStream != false) return;
-        var duration = Duration;
-        if (duration <= TimeSpan.Zero) return;
+        if (_disposed || !double.IsFinite(fraction) || Current?.IsStream != false ||
+            _local is not { } local || local.Duration <= TimeSpan.Zero)
+            return; // A live stream never becomes an artificial timeline.
+
         try
         {
-            p.Position = TimeSpan.FromTicks((long)(duration.Ticks * Math.Clamp(fraction, 0, 1)));
-            Notify();
+            local.Seek(Math.Clamp(fraction, 0, 1));
+            _playing = local.IsPlaying;
+            _status = _playing ? "Воспроизведение" : "Пауза";
         }
-        catch (InvalidOperationException) { }
-        catch (ArgumentException) { }
+        catch (Exception)
+        {
+            ReleasePlayer();
+            _status = "Не удалось изменить позицию локальной записи";
+        }
+        Notify();
     }
 
     private void PlaySelected()
@@ -347,6 +401,12 @@ public sealed class AudioController : IDisposable
         {
             _status = "Сначала добавь музыку";
             Notify();
+            return;
+        }
+
+        if (!track.IsStream)
+        {
+            PlayLocal(track);
             return;
         }
 
@@ -367,16 +427,10 @@ public sealed class AudioController : IDisposable
             return;
         }
 
-        if (!track.IsStream && !TryLocalFile(track.Source, out _))
-        {
-            _status = "Файл больше не доступен";
-            Notify();
-            return;
-        }
-
         try
         {
-            // New player per source isolates late events from a previous track.
+            // New WPF player per stream isolates late events from a previous track.
+            // Set app volume before Open/Play; no DSP or fake analyzer is attached.
             var player = new MediaPlayer { Volume = _volume };
             _player = player;
             _opened = false;
@@ -398,9 +452,117 @@ public sealed class AudioController : IDisposable
         Notify();
     }
 
+    private void PlayLocal(RadioTrack track)
+    {
+        try
+        {
+            if (_local is null)
+            {
+                // Inert restoring/browsing never reaches this check. A selected
+                // local path is decoded only after an explicit play action (or the
+                // existing natural-end playlist advance).
+                if (!TryLocalFile(track.Source, out string path))
+                {
+                    _status = "Файл больше не доступен";
+                    Notify();
+                    return;
+                }
+
+                // Construction initializes an idle native output with the current
+                // app gain, including true zero. No automatic WPF fallback can
+                // bypass DSP or surprise the user after a native failure.
+                var local = new LocalAudioSession(path, _volume, _equalizerGains);
+                _local = local;
+                _localTrack = track;
+                _opened = true;
+
+                _localEndedHandler = (sender, _) =>
+                {
+                    if (ReferenceEquals(sender, local))
+                        DispatchLocal(() => OnLocalEnded(local));
+                };
+                _localFailedHandler = message => DispatchLocal(() => OnLocalFailed(local, message));
+                local.Ended += _localEndedHandler;
+                local.Failed += _localFailedHandler;
+            }
+
+            // Preserve playback intent until the exact session's terminal
+            // notification arrives, including natural EOF of a very short track.
+            _playing = true;
+            var selected = _local!;
+            selected.Play();
+            _status = selected.IsPlaying ? NowPlaying(track) : "Ожидание результата локального источника…";
+        }
+        catch (Exception ex)
+        {
+            // Some decoder/audio-device exceptions are not WPF exception types.
+            // The type alone is safe to show; raw messages may contain file paths.
+            ReleasePlayer();
+            _status = $"Не удалось открыть локальный звук ({ex.GetType().Name})";
+        }
+        Notify();
+    }
+
+    private bool IsActiveLocal(LocalAudioSession session) => !_disposed
+        && ReferenceEquals(session, _local) && ReferenceEquals(Current, _localTrack);
+
+    private void DispatchLocal(Action callback)
+    {
+        // The backend posts notifications on its captured caller context when it
+        // exists. Still explicitly enforce the controller's WPF dispatcher.
+        if (_dispatcher.HasShutdownStarted || _dispatcher.HasShutdownFinished) return;
+        if (_dispatcher.CheckAccess())
+        {
+            callback();
+            return;
+        }
+
+        try { _dispatcher.BeginInvoke(DispatcherPriority.Normal, callback); }
+        catch (InvalidOperationException) { }
+    }
+
+    private void OnLocalEnded(LocalAudioSession session)
+    {
+        // A queued notification from a removed/replaced/restarted session must
+        // never alter the current source, even if its queue index was reused.
+        if (!IsActiveLocal(session) || session.IsPlaying) return;
+        if (_playing && _currentIndex + 1 < _tracks.Count)
+        {
+            Select(_currentIndex + 1, true);
+            return;
+        }
+        ReleasePlayer();
+        _status = "Воспроизведение завершено";
+        Notify();
+    }
+
+    private void OnLocalFailed(LocalAudioSession session, string message)
+    {
+        if (!IsActiveLocal(session) || session.IsPlaying) return;
+        ReleasePlayer();
+        _status = string.IsNullOrWhiteSpace(message)
+            ? "Не удалось воспроизвести локальную запись"
+            : message; // LocalAudioSession emits only sanitized diagnostics.
+        Notify();
+    }
     private void Pause()
     {
         _playing = false;
+        if (_local is { } local)
+        {
+            try { local.Pause(); }
+            catch (Exception)
+            {
+                ReleasePlayer();
+                _status = "Не удалось приостановить локальную запись";
+                Notify();
+                return;
+            }
+            _status = "Пауза";
+            Notify();
+            return;
+        }
+
         if (_player is { } p)
         {
             try { p.Pause(); }
@@ -482,9 +644,26 @@ public sealed class AudioController : IDisposable
     private void ReleasePlayer()
     {
         var old = _player;
+        var oldLocal = _local;
+        var endedHandler = _localEndedHandler;
+        var failedHandler = _localFailedHandler;
         _player = null;
+        _local = null;
+        _localTrack = null;
+        _localEndedHandler = null;
+        _localFailedHandler = null;
         _opened = false;
         _playing = false;
+
+        // Unpublish identity before disposing. Never let a callback arriving
+        // during device teardown select another track or mutate a new session.
+        if (oldLocal is not null)
+        {
+            if (endedHandler is not null) oldLocal.Ended -= endedHandler;
+            if (failedHandler is not null) oldLocal.Failed -= failedHandler;
+            try { oldLocal.Dispose(); }
+            catch (Exception) { }
+        }
         if (old is null) return;
 
         old.MediaOpened -= OnMediaOpened;
@@ -555,4 +734,3 @@ public sealed class AudioController : IDisposable
         Changed = null;
     }
 }
-

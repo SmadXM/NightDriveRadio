@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace NightDriveRadio;
 
@@ -13,6 +14,7 @@ public sealed record StationSetting(string Title, string Url);
 public sealed class RadioSettings
 {
     private const int CurrentVersion = 1;
+    private const int EqualizerBandCount = 10;
     private const int MaxLocalFiles = 500;
     private const int MaxStations = 100;
     private const int MaxFavorites = MaxLocalFiles + MaxStations;
@@ -47,6 +49,10 @@ public sealed class RadioSettings
     public string SceneId { get; set; } = "rain-city";
     public double TrafficVolume { get; set; } = .18;
     public double RainSoundVolume { get; set; } = .5;
+
+    /// <summary>Gain in dB at 31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 Hz; bounded to ±6 dB.</summary>
+    [JsonConverter(typeof(EqualizerGainsConverter))]
+    public double[] EqualizerGains { get; set; } = new double[EqualizerBandCount];
     public bool Wipers { get; set; }
     public bool Compact { get; set; }
     public List<string> LocalFiles { get; set; } = new();
@@ -191,6 +197,7 @@ public sealed class RadioSettings
                 ? input.SceneId : "rain-city",
             TrafficVolume = Clamp01(input.TrafficVolume, .18),
             RainSoundVolume = Clamp01(input.RainSoundVolume, .5),
+            EqualizerGains = SanitizeEqualizerGains(input.EqualizerGains),
             Wipers = input.Wipers,
             Compact = input.Compact
         };
@@ -252,6 +259,53 @@ public sealed class RadioSettings
             if (known is not null) result.Favorites.Add(known);
         }
         return result;
+    }
+
+    private static double ClampGain(double value)
+        => double.IsFinite(value) ? Math.Clamp(value, -6.0, 6.0) : 0.0;
+
+    private static double[] SanitizeEqualizerGains(double[]? gains)
+    {
+        var result = new double[EqualizerBandCount];
+        if (gains is null) return result;
+        for (var i = 0; i < Math.Min(gains.Length, result.Length); i++)
+            result[i] = ClampGain(gains[i]);
+        return result;
+    }
+
+    // Isolate damaged EQ data from otherwise readable v1 settings. Consume excess
+    // values without allocating a proportional array; malformed slots become 0 dB.
+    public sealed class EqualizerGainsConverter : JsonConverter<double[]>
+    {
+        public override double[] Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+        {
+            var result = new double[EqualizerBandCount];
+            if (reader.TokenType != JsonTokenType.StartArray)
+            {
+                reader.Skip();
+                return result;
+            }
+
+            var index = 0;
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (index < result.Length)
+                {
+                    if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out var value))
+                        result[index] = ClampGain(value);
+                    index++;
+                }
+                reader.Skip();
+            }
+            return result;
+        }
+
+        public override void Write(Utf8JsonWriter writer, double[] value, JsonSerializerOptions options)
+        {
+            writer.WriteStartArray();
+            foreach (var gain in SanitizeEqualizerGains(value)) writer.WriteNumberValue(gain);
+            writer.WriteEndArray();
+        }
     }
 
     private static double Clamp01(double value, double fallback)
@@ -353,4 +407,3 @@ public sealed class RadioSettings
         => ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException
             or ArgumentException or InvalidOperationException or System.Security.SecurityException;
 }
-

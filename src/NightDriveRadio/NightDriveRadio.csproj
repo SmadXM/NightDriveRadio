@@ -8,9 +8,11 @@
     <RootNamespace>NightDriveRadio</RootNamespace>
     <AssemblyName>NightDriveRadio</AssemblyName>
     <StartupObject>NightDriveRadio.Program</StartupObject>
-    <Version>0.1.3</Version>
+    <Version>0.1.4</Version>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="NAudio" Version="[3.4.0]" />
     <None Include="..\..\assets\cockpit.png"
           Link="assets\cockpit.png"
           CopyToOutputDirectory="PreserveNewest"
@@ -26,6 +28,3 @@
           CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>
-
-
-

@@ -36,7 +36,19 @@ public sealed class MainWindow : Window
         new("snow-quarter","Зимняя улица","cockpit-snow.png","Тихий снег, холодный город",.35,true,.38,.59,.14)
     };
     private readonly bool _preview;
-    private readonly bool _previewPlaylist; private readonly bool _previewCompact;
+    private readonly bool _previewPlaylist; private readonly bool _previewCompact; private readonly bool _previewEqualizer;
+    private static readonly string[] EqBands={"31","62","125","250","500","1k","2k","4k","8k","16k"};
+    private const double EqLimit=6;
+    private double[] _eqGains=new double[10];
+    private readonly Slider[] _eqSliders=new Slider[10];
+    private readonly TextBlock[] _eqValues=new TextBlock[10];
+    private readonly Border[] _eqMeters=new Border[10];
+    private Border _eqPeak=null!;
+    private ScaleTransform _eqPeakScale=null!;
+    private TextBlock _eqInfo=null!;
+    private Button _eqButton=null!;
+    private FrameworkElement _eqPanel=null!;
+    private bool _eqOpen,_eqUpdating;
     private readonly string? _previewScene;
     private readonly RadioSettings _loaded;
     private readonly AudioController _audio=new();
@@ -74,9 +86,9 @@ public sealed class MainWindow : Window
     private int _listCount=-1;
     private double _lastRain=.4,_fullWidth=1280,_fullHeight=790;
 
-    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false,bool previewCompact=false)
+    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false,bool previewCompact=false,bool previewEqualizer=false)
     {
-        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;_previewCompact=preview&&previewCompact;
+        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;_previewCompact=preview&&previewCompact;_previewEqualizer=preview&&previewEqualizer;
         Title="Night Drive Radio · ночной эфир";
         FontFamily=new FontFamily("Segoe UI"); FontSize=13; Foreground=TextInk; Background=Back;
         SnapsToDevicePixels=true; UseLayoutRounding=true;
@@ -88,6 +100,8 @@ public sealed class MainWindow : Window
         catch {_loaded=new RadioSettings();}
         _favorites=new HashSet<string>(_loaded.Favorites??new(),StringComparer.Ordinal);
         _audio.Volume=_loaded.Volume;
+        _eqGains=NormalizeEq(_loaded.EqualizerGains);
+        _audio.SetEqualizerGains((double[])_eqGains.Clone());
         if(!preview)
             _audio.RestorePlaylist(_loaded);
         else if(_previewPlaylist)
@@ -107,7 +121,8 @@ public sealed class MainWindow : Window
         _saveTimer.Tick+=(_,_)=>{_saveTimer.Stop();SaveSettings(false);};
         BuildContent();
         _audio.Changed+=(_,_)=>RefreshTransport();
-        _playlistOpen=_previewPlaylist;
+        _playlistOpen=_previewPlaylist&&!_previewEqualizer;
+        _eqOpen=_previewEqualizer;
         ApplyCompact(preview?_previewCompact:_loaded.Compact,initial:true);
         RefreshTransport();
         Loaded+=(_,_)=>{if(!_preview)_clock.Start();};
@@ -149,7 +164,9 @@ public sealed class MainWindow : Window
         _root.Children.Add(BuildDock());
         _playlistPanel=BuildPlaylist();
         System.Windows.Controls.Panel.SetZIndex(_playlistPanel,3);
-        _root.Children.Add(_playlistPanel); Content=_root;
+        _root.Children.Add(_playlistPanel);
+        _eqPanel=BuildEqualizer();System.Windows.Controls.Panel.SetZIndex(_eqPanel,4);_root.Children.Add(_eqPanel);
+        Content=_root;
     }
 
     private FrameworkElement BuildHeader()
@@ -279,6 +296,8 @@ public sealed class MainWindow : Window
         var files=Btn("+ Файлы",AddFilesDialog,"Выбрать локальные аудиофайлы");files.Margin=new Thickness(3,0,0,0);commands.Children.Add(files);
         var station=Btn("+ Радио",AddStationDialog,"Добавить прямую ссылку на интернет-радио");station.Margin=new Thickness(3,0,0,0);commands.Children.Add(station);
         _showPlaylist=Btn("Список",TogglePlaylist,"Открыть плейлист");_showPlaylist.Margin=new Thickness(3,0,0,0);commands.Children.Add(_showPlaylist);
+        _eqButton=Btn("EQ",ToggleEqualizer,"Десятиполосный эквалайзер для локальных файлов");
+        _eqButton.Margin=new Thickness(3,0,0,0);AutomationProperties.SetName(_eqButton,"Эквалайзер");commands.Children.Add(_eqButton);
         Grid.SetColumn(commands,1);controls.Children.Add(commands);
         var sound=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
         sound.Children.Add(new Border{Width=1,Height=33,Background=Edge,Margin=new Thickness(0,0,10,0)});
@@ -369,6 +388,161 @@ public sealed class MainWindow : Window
         if(_knobAngle is not null)_knobAngle.Angle=-135+270*_audio.Volume;
         if(_volumeText is not null)_volumeText.Text=$"{_audio.Volume*100:0}%";
     }
+
+    private static double[] NormalizeEq(double[]? source)
+    {
+        var result=new double[10];
+        if(source is not {Length:10})return result;
+        for(int i=0;i<10;i++)result[i]=double.IsFinite(source[i])?Math.Clamp(source[i],-EqLimit,EqLimit):0;
+        return result;
+    }
+
+    private FrameworkElement BuildEqualizer()
+    {
+        var body=new StackPanel();
+        var header=new Grid{Margin=new Thickness(0,0,0,7)};
+        header.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        header.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var labels=new StackPanel();
+        labels.Children.Add(Txt("Эквалайзер",18,TextInk,FontWeights.SemiBold));
+        var spec=Mono("10 BAND / ±6 dB / LOCAL DSP",10,DisplayDim);spec.Margin=new Thickness(0,3,0,0);labels.Children.Add(spec);
+        header.Children.Add(labels);
+        var close=Btn("×",()=>{_eqOpen=false;RefreshEqualizerVisibility();},"Закрыть эквалайзер");
+        close.MinWidth=30;close.Padding=new Thickness(5,2,5,2);close.FontSize=19;Grid.SetColumn(close,1);header.Children.Add(close);body.Children.Add(header);
+
+        var filterRow=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,0,9)};
+        var presetLabel=Mono("PRESET",10,Dim);presetLabel.VerticalAlignment=VerticalAlignment.Center;presetLabel.Margin=new Thickness(0,0,8,0);filterRow.Children.Add(presetLabel);
+        foreach(var preset in new (string Title,double[] Gains)[]{
+            ("Сброс",new double[10]),("Тёплый",new double[]{2,3,2,1,0,0,-1,-1,-1,-1}),
+            ("Бас",new double[]{4,4,3,1,0,0,0,0,1,1}),
+            ("Голос",new double[]{-3,-2,-1,0,1,2,3,2,0,-1})})
+        {
+            var button=Btn(preset.Title,()=>ApplyEqPreset(preset.Gains),"Применить профиль ко всем десяти полосам");
+            button.Padding=new Thickness(9,4,9,4);button.MinHeight=26;button.Margin=new Thickness(0,0,4,0);filterRow.Children.Add(button);
+        }
+        body.Children.Add(filterRow);
+
+        var display=new Grid{Background=Ink("#14110D"),Margin=new Thickness(0,0,0,8)};
+        display.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(23)});
+        display.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        var scale=new StackPanel{Height=100,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,22,0,0)};
+        scale.Children.Add(Mono("+6",9,DisplayDim));var zero=Mono(" 0",9,DisplayDim);zero.Margin=new Thickness(0,31,0,0);scale.Children.Add(zero);
+        var minus=Mono("−6",9,DisplayDim);minus.Margin=new Thickness(0,31,0,0);scale.Children.Add(minus);display.Children.Add(scale);
+        var bands=new UniformGrid{Rows=1,Columns=10};var vertical=MakeEqualizerSliderStyle();
+        for(int i=0;i<10;i++)
+        {
+            int band=i;var stack=new StackPanel{HorizontalAlignment=HorizontalAlignment.Stretch,Margin=new Thickness(0,5,0,4)};
+            _eqValues[i]=Mono("0",10,DisplayInk);_eqValues[i].HorizontalAlignment=HorizontalAlignment.Center;stack.Children.Add(_eqValues[i]);
+            var slider=new Slider{Style=vertical,Orientation=Orientation.Vertical,Minimum=-EqLimit,Maximum=EqLimit,
+                Value=_eqGains[i],TickFrequency=.5,IsSnapToTickEnabled=true,SmallChange=.5,LargeChange=1,
+                Height=102,Width=28,IsMoveToPointEnabled=true,HorizontalAlignment=HorizontalAlignment.Center,
+                ToolTip=$"{EqBands[i]} Гц · усиление в дБ"};
+            AutomationProperties.SetName(slider,$"Полоса {EqBands[i]} Гц, усиление в децибелах");
+            _eqSliders[i]=slider;
+            slider.ValueChanged+=(_,e)=>
+            {
+                if(_eqUpdating||_preview)return;
+                _eqGains[band]=e.NewValue;UpdateEqValues();_audio.SetEqualizerGains((double[])_eqGains.Clone());MarkDirty();
+            };
+            stack.Children.Add(slider);
+            var freq=Mono(EqBands[i],10,DisplayDim);freq.HorizontalAlignment=HorizontalAlignment.Center;freq.Margin=new Thickness(0,3,0,6);stack.Children.Add(freq);
+            var channel=new Grid{Height=27,Width=20,Background=Ink("#221C14"),ClipToBounds=true,HorizontalAlignment=HorizontalAlignment.Center};
+            _eqMeters[i]=new Border{Height=0,Background=Gold,VerticalAlignment=VerticalAlignment.Bottom};
+            channel.Children.Add(_eqMeters[i]);stack.Children.Add(channel);bands.Children.Add(stack);
+        }
+        Grid.SetColumn(bands,1);display.Children.Add(bands);
+        body.Children.Add(new Border{Background=Ink("#14110D"),BorderBrush=Ink("#4D3D2D"),BorderThickness=new Thickness(1),
+            Padding=new Thickness(7,3,7,3),Child=display});
+        var level=new Grid{Margin=new Thickness(0,0,0,6)};level.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});level.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        var meterTitle=Mono("POST EQ / PEAK",10,DisplayDim);meterTitle.VerticalAlignment=VerticalAlignment.Center;meterTitle.Margin=new Thickness(0,0,8,0);level.Children.Add(meterTitle);
+        var peakTrack=new Grid{Height=5,Background=Ink("#413224"),VerticalAlignment=VerticalAlignment.Center,ClipToBounds=true};
+        _eqPeakScale=new ScaleTransform(0,1);_eqPeak=new Border{Background=Gold,RenderTransform=_eqPeakScale,RenderTransformOrigin=new Point(0,.5)};peakTrack.Children.Add(_eqPeak);
+        Grid.SetColumn(peakTrack,1);level.Children.Add(peakTrack);body.Children.Add(level);
+        _eqInfo=Txt("",11,Dim);_eqInfo.TextWrapping=TextWrapping.Wrap;body.Children.Add(_eqInfo);
+        var scroll=new ScrollViewer{Content=body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        var frame=Card(scroll,new Thickness(12),3);frame.Width=438;frame.HorizontalAlignment=HorizontalAlignment.Left;
+        frame.VerticalAlignment=VerticalAlignment.Bottom;frame.Margin=new Thickness(20,0,0,174);
+        _root.SizeChanged+=(_,e)=>frame.MaxHeight=Math.Max(170,e.NewSize.Height-218);
+        frame.Visibility=Visibility.Collapsed;UpdateEqValues();return frame;
+    }
+
+    private void ApplyEqPreset(double[] values)
+    {
+        if(_preview)return;
+        _eqGains=NormalizeEq(values);_eqUpdating=true;
+        try{for(int i=0;i<10;i++)_eqSliders[i].Value=_eqGains[i];}
+        finally{_eqUpdating=false;}
+        UpdateEqValues();_audio.SetEqualizerGains((double[])_eqGains.Clone());MarkDirty();
+    }
+
+    private void UpdateEqValues()
+    {
+        for(int i=0;i<10;i++)
+            if(_eqValues[i] is not null)_eqValues[i].Text=$"{_eqGains[i]:+0.#;-0.#;0}";
+    }
+
+    private void ToggleEqualizer()
+    {
+        if(_preview)return;
+        if(_compact)ApplyCompact(false);
+        _eqOpen=!_eqOpen;
+        if(_eqOpen){_playlistOpen=false;RefreshPlaylistVisibility();}
+        RefreshEqualizerVisibility();RefreshEqualizer();
+    }
+
+    private void RefreshEqualizerVisibility()
+    {
+        if(_eqPanel is null)return;
+        bool visible=_eqOpen&&!_compact;_eqPanel.Visibility=visible?Visibility.Visible:Visibility.Collapsed;Active(_eqButton,visible);
+    }
+
+    private void RefreshEqualizer()
+    {
+        if(_eqPanel is null||!_eqOpen||_compact)return;
+        bool local=_audio.Current?.IsStream==false;
+        bool signal=local&&_audio.EqAvailable&&_audio.IsPlaying&&!_preview;
+        var spectrum=signal?_audio.Spectrum:null;
+        for(int i=0;i<10;i++)
+        {
+            double value=spectrum is {Length:10}&&double.IsFinite(spectrum[i])?Math.Clamp(spectrum[i],0,1):0;
+            _eqMeters[i].Height=value*27;
+        }
+        double peak=signal&&double.IsFinite(_audio.Peak)?Math.Clamp(_audio.Peak,0,1):0;
+        _eqPeakScale.ScaleX=peak;
+        _eqInfo.Text=_audio.Current?.IsStream==true?"Интернет-радио: DSP недоступен · сохранённый профиль применяется к локальным файлам."
+            :signal?"Реальный спектр после EQ, до регулятора громкости."
+            :"DSP для локальных файлов · нет сигнала. Полосы можно настроить заранее.";
+    }
+
+    private static Style MakeEqualizerSliderStyle()=>(Style)XamlReader.Parse("""
+        <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+               xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type Slider}">
+          <Setter Property="Cursor" Value="Hand"/>
+          <Setter Property="Template"><Setter.Value>
+            <ControlTemplate TargetType="{x:Type Slider}">
+              <Grid Background="Transparent">
+                <Border Width="3" Background="#FF4D3C29" HorizontalAlignment="Center" Margin="0,4"/>
+                <Border Height="1" Width="18" Background="#FF835B34" VerticalAlignment="Center"/>
+                <Track x:Name="PART_Track" Orientation="Vertical" IsDirectionReversed="{TemplateBinding IsDirectionReversed}"
+                       Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                       Value="{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                  <Track.DecreaseRepeatButton><RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
+                    <RepeatButton.Template><ControlTemplate TargetType="{x:Type RepeatButton}"><Grid Background="Transparent"/></ControlTemplate></RepeatButton.Template>
+                  </RepeatButton></Track.DecreaseRepeatButton>
+                  <Track.Thumb><Thumb Width="18" Height="8" HorizontalAlignment="Center">
+                    <Thumb.Template><ControlTemplate TargetType="{x:Type Thumb}">
+                      <Border Background="#FFBB8243" BorderBrush="#FFF6AD55" BorderThickness="1" CornerRadius="1"/>
+                    </ControlTemplate></Thumb.Template>
+                  </Thumb></Track.Thumb>
+                  <Track.IncreaseRepeatButton><RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
+                    <RepeatButton.Template><ControlTemplate TargetType="{x:Type RepeatButton}"><Grid Background="Transparent"/></ControlTemplate></RepeatButton.Template>
+                  </RepeatButton></Track.IncreaseRepeatButton>
+                </Track>
+              </Grid>
+            </ControlTemplate>
+          </Setter.Value></Setter>
+        </Style>
+        """);
 
     private FrameworkElement BuildPlaylist()
     {
@@ -466,7 +640,7 @@ public sealed class MainWindow : Window
             if(!_volume.IsMouseCaptureWithin)_volume.Value=_audio.Volume;RefreshVolumeDial();
             RefreshAtmosphere();
             Active(_ambienceButton,_ambience.Enabled);_ambienceButton.Content=_ambience.Enabled?"Фон · вкл.":"Фон · выкл.";
-            Active(_showPlaylist,_playlistOpen);_compactButton.Content=_compact?"Развернуть":"Компактно";RefreshTracks();
+            Active(_showPlaylist,_playlistOpen);_compactButton.Content=_compact?"Развернуть":"Компактно";RefreshTracks();RefreshEqualizer();
         }
         finally{_syncing=false;}
     }
@@ -591,11 +765,14 @@ public sealed class MainWindow : Window
 
     private void TogglePlaylist()
     {
-        if(_compact)ApplyCompact(false);_playlistOpen=!_playlistOpen;RefreshPlaylistVisibility();
+        if(_compact)ApplyCompact(false);_playlistOpen=!_playlistOpen;
+        if(_playlistOpen){_eqOpen=false;RefreshEqualizerVisibility();}
+        RefreshPlaylistVisibility();
     }
     private void RefreshPlaylistVisibility()
     {
         _playlistPanel.Visibility=_playlistOpen&&!_compact?Visibility.Visible:Visibility.Collapsed;Active(_showPlaylist,_playlistOpen&&!_compact);
+        if(_playlistOpen&&!_compact&&_eqOpen){_eqOpen=false;RefreshEqualizerVisibility();}
     }
     private bool IsFavorite(RadioTrack t)=>_favorites.Contains(t.Source)||(!t.IsStream&&_favorites.Any(k=>string.Equals(k,t.Source,StringComparison.OrdinalIgnoreCase)));
     private void ToggleFavorite()
@@ -743,14 +920,14 @@ public sealed class MainWindow : Window
         if(compact)
         {
             if(!initial){_restoreMax=WindowState==WindowState.Maximized;var restored=RestoreBounds;_fullWidth=restored.Width>800?restored.Width:Math.Max(800,Width);_fullHeight=restored.Height>480?restored.Height:Math.Max(480,Height);WindowState=WindowState.Normal;}
-            MinWidth=690;MinHeight=245;Width=790;Height=270;_playlistOpen=false;
+            MinWidth=690;MinHeight=245;Width=790;Height=270;_playlistOpen=false;_eqOpen=false;
         }
         else if(!initial){MinWidth=800;MinHeight=480;Width=Math.Max(MinWidth,_fullWidth);Height=Math.Max(MinHeight,_fullHeight);if(_restoreMax)WindowState=WindowState.Maximized;}
         _compact=compact;_scene.Visibility=compact?Visibility.Collapsed:Visibility.Visible;_rain.MotionEnabled=!compact&&!_preview;
         _brandSub.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
         _scenePopup.IsOpen=false;_mixPopup.IsOpen=false;
         _root.Background=compact?Gradient("#252628","#101112",90):Back;
-        RefreshPlaylistVisibility();if(!initial)MarkDirty();RefreshTransport();
+        RefreshPlaylistVisibility();RefreshEqualizerVisibility();if(!initial)MarkDirty();RefreshTransport();
     }
 
     private void MarkDirty()
@@ -766,7 +943,7 @@ public sealed class MainWindow : Window
                 SceneId=_currentScene.Id,RainSoundVolume=_rainSoundVolume,TrafficVolume=_trafficVolume,
                 LocalFiles=_audio.Tracks.Where(t=>!t.IsStream).Select(t=>t.Source).ToList(),
                 Stations=_audio.Tracks.Where(t=>t.IsStream).Select(t=>new StationSetting(t.Title,t.Source)).ToList(),
-                QueueOrder=_audio.Tracks.Select(t=>t.Source).ToList(),
+                QueueOrder=_audio.Tracks.Select(t=>t.Source).ToList(),EqualizerGains=(double[])_eqGains.Clone(),
                 Favorites=new HashSet<string>(_audio.Tracks.Where(IsFavorite).Select(t=>t.Source),StringComparer.Ordinal)};
             bool saved=next.Save();if(saved)_dirty=false;if(explicitRequest||!saved)SetNotice(saved?"Настройки сохранены локально":"Не удалось сохранить настройки");
         }
@@ -780,6 +957,7 @@ public sealed class MainWindow : Window
     {
         if(e.Key==Key.S&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){SaveSettings(true);e.Handled=true;}
         else if(e.Key==Key.Escape&&(_scenePopup.IsOpen||_mixPopup.IsOpen)){_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;e.Handled=true;}
+        else if(e.Key==Key.Escape&&_eqOpen){_eqOpen=false;RefreshEqualizerVisibility();e.Handled=true;}
         else if(e.Key==Key.Escape&&_playlistOpen){_playlistOpen=false;RefreshPlaylistVisibility();e.Handled=true;}
         else if(e.Key==Key.Space&&Keyboard.FocusedElement is not Button&&Keyboard.FocusedElement is not Slider&&Keyboard.FocusedElement is not Thumb&&Keyboard.FocusedElement is not ListBoxItem&&Keyboard.FocusedElement is not ListBox&&Keyboard.FocusedElement is not TextBox){_audio.Toggle();e.Handled=true;}
     }

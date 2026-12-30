@@ -6,13 +6,13 @@ An atmospheric, lightweight Windows music player from a late-night car interior.
 
 ![Winter street](docs/screenshots/winter.png)
 
-## Build and run (v0.1.3)
+## Build and run (v0.1.4)
 
-Requires the .NET 10 SDK with Windows desktop support. No additional packages.
+Requires the .NET 10 SDK with Windows desktop support. The NuGet dependency NAudio 3.4.0 is pinned (see the package lock and MIT license).
 
 ```powershell
-dotnet build src/NightDriveRadio/NightDriveRadio.csproj -c Release -o releases/0.1.3
-.\PLAY_NIGHT_DRIVE_RADIO_0.1.3.cmd
+dotnet build src/NightDriveRadio/NightDriveRadio.csproj -c Release -o releases/0.1.4
+.\PLAY_NIGHT_DRIVE_RADIO_0.1.4.cmd
 ```
 
 The application starts silent. Add audio files or a direct authorized HTTP(S) radio station, then press Play. Scene presets: rainy city center, dry neon avenue and snowy neighborhood. Weather and ambience are controlled independently. The scenes are original static artwork with lightweight animated 2D layers, not a 3D driving game. Local settings stay on the PC. No external commercial music is included.
@@ -29,3 +29,9 @@ The v0.1.3 design is an original automotive-inspired amber display and a real in
 
 ![Compact](docs/screenshots/compact-r4.png)
 
+
+## Local-file equalizer
+
+Ten real EQ bands (31 Hz to 16 kHz, ±6 dB), presets, saved gains, independent per-channel filters and automatic headroom. The spectrum and peak are measured from decoded PCM after EQ and before app volume; idle and live streams show no signal. Local playback uses NAudio shared-mode WASAPI; live radio and ambience remain on their existing Windows playback paths. Direct streams do not support this EQ. No capture, loopback or system volume changes. [NAudio 3.4.0 (MIT)](https://github.com/naudio/NAudio/blob/v3.4.0/LICENSE).
+
+![Local-file equalizer](docs/screenshots/equalizer-r5.png)
