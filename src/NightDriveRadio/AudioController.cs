@@ -36,6 +36,9 @@ public sealed class AudioController : IDisposable
     private bool _opened;
     private bool _disposed;
     private double _volume = 0.75;
+    private bool _shuffle;
+    private string _repeatMode = "off";
+    private readonly List<RadioTrack> _shuffleOrder = new();
     private string _status = "Добавь музыку или свою радиостанцию";
 
     public AudioController()
@@ -51,6 +54,30 @@ public sealed class AudioController : IDisposable
     public bool IsPlaying => _playing;
     public string Status => _status;
     public event EventHandler? Changed;
+
+    public bool Shuffle
+    {
+        get => _shuffle;
+        set
+        {
+            if (_disposed || _shuffle == value) return;
+            _shuffle = value;
+            _shuffleOrder.Clear();
+            Notify();
+        }
+    }
+
+    public string RepeatMode
+    {
+        get => _repeatMode;
+        set
+        {
+            var normalized = RadioSettings.NormalizeRepeatMode(value);
+            if (_disposed || _repeatMode == normalized) return;
+            _repeatMode = normalized;
+            Notify();
+        }
+    }
 
     /// <summary>EQ and analysis belong only to an explicitly opened local DSP session.</summary>
     public bool EqAvailable => !_disposed && _local is not null;
@@ -197,6 +224,9 @@ public sealed class AudioController : IDisposable
         ReleasePlayer();
         _tracks.Clear();
         _tracks.AddRange(restored);
+        _shuffle = settings.Shuffle;
+        _repeatMode = RadioSettings.NormalizeRepeatMode(settings.RepeatMode);
+        _shuffleOrder.Clear();
         _currentIndex = _tracks.Count == 0 ? -1 : 0;
         _status = _tracks.Count == 0
             ? "Добавь музыку или свою радиостанцию"
@@ -228,6 +258,7 @@ public sealed class AudioController : IDisposable
             }
 
             _tracks.Add(new RadioTrack(LocalTitle(path), path));
+            _shuffleOrder.Clear();
             added++;
         }
 
@@ -286,6 +317,7 @@ public sealed class AudioController : IDisposable
         bool removingCurrent = index == _currentIndex;
         if (removingCurrent) ReleasePlayer();
         _tracks.RemoveAt(index);
+        _shuffleOrder.Clear();
 
         if (_tracks.Count == 0)
         {
@@ -327,8 +359,12 @@ public sealed class AudioController : IDisposable
     }
     /// <summary>Selects a playlist row. play:false is inert even for remote streams.</summary>
     public void Select(int index, bool play = true)
+        => SelectCore(index, play, explicitSelection: true);
+
+    private void SelectCore(int index, bool play, bool explicitSelection = false)
     {
         if (_disposed || index < 0 || index >= _tracks.Count) return;
+        if (explicitSelection && index != _currentIndex) _shuffleOrder.Clear();
         if (index != _currentIndex)
         {
             ReleasePlayer();
@@ -359,19 +395,76 @@ public sealed class AudioController : IDisposable
         PlaySelected();
     }
 
-    // Manual next/previous cycle through the list; paused remains paused.
-    public void Next()
+    // Manual navigation wraps independently of repeat mode; paused remains paused.
+    // A station must be selected by name: neither shuffle nor sequential transport
+    // silently connects to a different (or newly encountered) remote station.
+    public void Next() => Navigate(+1, naturalEnd: false);
+    public void Previous() => Navigate(-1, naturalEnd: false);
+
+    private bool Navigate(int direction, bool naturalEnd)
     {
-        if (_disposed || _tracks.Count == 0) return;
-        Select((_currentIndex + 1 + _tracks.Count) % _tracks.Count, _playing);
+        if (_disposed || _tracks.Count == 0) return false;
+        int target = -1;
+        bool wrap = !naturalEnd || _repeatMode == "all";
+        if (_shuffle)
+        {
+            if (_shuffleOrder.Count == 0) FillShuffle(anchorCurrent: true);
+            int count = _shuffleOrder.Count;
+            if (count == 0) return false;
+            int position = Current is { IsStream: false } current
+                ? _shuffleOrder.IndexOf(current) : -1;
+            int next = position < 0 ? (direction < 0 ? count - 1 : 0) : position + direction;
+            if (next < 0 || next >= count)
+            {
+                if (!wrap) return false;
+                if (naturalEnd)
+                {
+                    FillShuffle(anchorCurrent: false);
+                    next = 0;
+                }
+                else next = (next + count) % count;
+            }
+            target = _tracks.IndexOf(_shuffleOrder[next]);
+        }
+        else
+        {
+            for (int step = 1; step <= _tracks.Count; step++)
+            {
+                int next = _currentIndex < 0 && direction < 0
+                    ? _tracks.Count - step : _currentIndex + direction * step;
+                if (next < 0 || next >= _tracks.Count)
+                {
+                    if (!wrap) break;
+                    next = (next % _tracks.Count + _tracks.Count) % _tracks.Count;
+                }
+                if (!_tracks[next].IsStream) { target = next; break; }
+            }
+        }
+        if (target < 0) return false;
+        SelectCore(target, naturalEnd || _playing);
+        return true;
     }
 
-    public void Previous()
+    private void FillShuffle(bool anchorCurrent)
     {
-        if (_disposed || _tracks.Count == 0) return;
-        int previous = _currentIndex < 0 ? _tracks.Count - 1
-            : (_currentIndex - 1 + _tracks.Count) % _tracks.Count;
-        Select(previous, _playing);
+        _shuffleOrder.Clear();
+        foreach (var track in _tracks)
+            if (!track.IsStream) _shuffleOrder.Add(track);
+        // Fisher-Yates: a real random permutation, each local track once per cycle.
+        for (int i = _shuffleOrder.Count - 1; i > 0; i--)
+        {
+            int j = Random.Shared.Next(i + 1);
+            (_shuffleOrder[i], _shuffleOrder[j]) = (_shuffleOrder[j], _shuffleOrder[i]);
+        }
+        if (Current is not { IsStream: false } current || _shuffleOrder.Count < 2) return;
+        int currentPosition = _shuffleOrder.IndexOf(current);
+        if (anchorCurrent && currentPosition > 0)
+            (_shuffleOrder[0], _shuffleOrder[currentPosition]) = (_shuffleOrder[currentPosition], _shuffleOrder[0]);
+        else if (!anchorCurrent && currentPosition == 0)
+        {
+            int replacement = Random.Shared.Next(1, _shuffleOrder.Count);
+            (_shuffleOrder[0], _shuffleOrder[replacement]) = (_shuffleOrder[replacement], _shuffleOrder[0]);
+        }
     }
 
     public void Seek(double fraction)
@@ -526,10 +619,15 @@ public sealed class AudioController : IDisposable
         // A queued notification from a removed/replaced/restarted session must
         // never alter the current source, even if its queue index was reused.
         if (!IsActiveLocal(session) || session.IsPlaying) return;
-        if (_playing && _currentIndex + 1 < _tracks.Count)
+        // Only a successful, non-empty local recording can loop/advance.
+        if (_playing && session.Duration > TimeSpan.Zero)
         {
-            Select(_currentIndex + 1, true);
-            return;
+            if (_repeatMode == "one")
+            {
+                PlaySelected();
+                return;
+            }
+            if (Navigate(+1, naturalEnd: true)) return;
         }
         ReleasePlayer();
         _status = "Воспроизведение завершено";
@@ -545,8 +643,9 @@ public sealed class AudioController : IDisposable
             : message; // LocalAudioSession emits only sanitized diagnostics.
         Notify();
     }
-    private void Pause()
+    public void Pause()
     {
+        if (_disposed || !_playing) return;
         _playing = false;
         if (_local is { } local)
         {
@@ -614,13 +713,9 @@ public sealed class AudioController : IDisposable
     private void OnMediaEnded(object? sender, EventArgs e)
     {
         if (!IsActiveSender(sender)) return;
-        if (_playing && _currentIndex + 1 < _tracks.Count)
-        {
-            Select(_currentIndex + 1, true);
-            return;
-        }
+        // Streams are explicitly chosen, never auto-reconnected or advanced on EOF.
         ReleasePlayer();
-        _status = "Воспроизведение завершено";
+        _status = "Эфир завершён";
         Notify();
     }
 

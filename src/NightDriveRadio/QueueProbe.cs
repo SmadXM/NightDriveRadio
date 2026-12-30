@@ -29,8 +29,19 @@ internal static class QueueProbe
         bool removedOther=audio.RemoveAt(2)&&audio.Current?.Source==rain&&audio.IsPlaying; // station metadata only
         bool removedActive=audio.RemoveAt(0)&&!audio.IsPlaying&&audio.Tracks.All(t=>t.Source!=rain)&&audio.Tracks.Any(t=>t.Source==unavailable);
         bool noFixtureDeleted=File.Exists(rain)&&File.Exists(traffic);
-        var result=new {inert,opened,moved,removedOther,removedActive,noFixtureDeleted,remaining=audio.Tracks.Count,volume=audio.Volume};
+        using var shuffle=new AudioController{Volume=0};
+        shuffle.RestorePlaylist(settings); shuffle.Select(0,false);
+        shuffle.Shuffle=true;shuffle.RepeatMode="all";
+        string first=shuffle.Current!.Source;
+        shuffle.Next();string second=shuffle.Current!.Source;
+        shuffle.Next();string third=shuffle.Current!.Source;
+        shuffle.Next();bool fullCycle=shuffle.Current!.Source==first;
+        shuffle.Previous();bool previous=shuffle.Current!.Source==third;
+        shuffle.Pause();bool idle=!shuffle.IsPlaying && shuffle.Position==TimeSpan.Zero && shuffle.Volume==0;
+        bool localOnly=new[]{first,second,third}.Distinct().Count()==3&&!new[]{first,second,third}.Contains(fixtureStation);
+        shuffle.RepeatMode="unknown";bool repeatBounded=shuffle.RepeatMode=="off";
+        var result=new {inert,opened,moved,removedOther,removedActive,noFixtureDeleted,remaining=audio.Tracks.Count,volume=audio.Volume,fullCycle,previous,idle,localOnly,repeatBounded};
         File.WriteAllText(resultPath,JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true}));
-        return inert&&opened&&moved&&removedOther&&removedActive&&noFixtureDeleted?0:1;
+        return inert&&opened&&moved&&removedOther&&removedActive&&noFixtureDeleted&&fullCycle&&previous&&idle&&localOnly&&repeatBounded?0:1;
     }
 }

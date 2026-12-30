@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Windows;
@@ -36,7 +37,12 @@ public sealed class MainWindow : Window
         new("snow-quarter","Зимняя улица","cockpit-snow.png","Тихий снег, холодный город",.35,true,.38,.59,.14)
     };
     private readonly bool _preview;
-    private readonly bool _previewPlaylist; private readonly bool _previewCompact; private readonly bool _previewEqualizer;
+    private readonly bool _previewPlaylist; private readonly bool _previewCompact; private readonly bool _previewEqualizer; private readonly bool _previewSleep;
+    private Button _shuffleButton=null!,_repeatButton=null!,_sleepButton=null!,_sleepCancel=null!;
+    private FrameworkElement _sleepPanel=null!;
+    private TextBlock _sleepInfo=null!;
+    private bool _sleepOpen;
+    private long? _sleepDeadline;
     private static readonly string[] EqBands={"31","62","125","250","500","1k","2k","4k","8k","16k"};
     private const double EqLimit=6;
     private double[] _eqGains=new double[10];
@@ -86,9 +92,9 @@ public sealed class MainWindow : Window
     private int _listCount=-1;
     private double _lastRain=.4,_fullWidth=1280,_fullHeight=790;
 
-    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false,bool previewCompact=false,bool previewEqualizer=false)
+    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false,bool previewCompact=false,bool previewEqualizer=false,bool previewSleep=false)
     {
-        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;_previewCompact=preview&&previewCompact;_previewEqualizer=preview&&previewEqualizer;
+        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;_previewCompact=preview&&previewCompact;_previewEqualizer=preview&&previewEqualizer;_previewSleep=preview&&previewSleep;
         Title="Night Drive Radio · ночной эфир";
         FontFamily=new FontFamily("Segoe UI"); FontSize=13; Foreground=TextInk; Background=Back;
         SnapsToDevicePixels=true; UseLayoutRounding=true;
@@ -100,6 +106,8 @@ public sealed class MainWindow : Window
         catch {_loaded=new RadioSettings();}
         _favorites=new HashSet<string>(_loaded.Favorites??new(),StringComparer.Ordinal);
         _audio.Volume=_loaded.Volume;
+        _audio.Shuffle=_loaded.Shuffle;
+        _audio.RepeatMode=NormalizeRepeat(_loaded.RepeatMode);
         _eqGains=NormalizeEq(_loaded.EqualizerGains);
         _audio.SetEqualizerGains((double[])_eqGains.Clone());
         if(!preview)
@@ -116,13 +124,13 @@ public sealed class MainWindow : Window
         _ambience.RainVolume=0;_ambience.TrafficVolume=_trafficVolume;
         _buttonStyle=MakeButtonStyle();_sliderStyle=MakeSliderStyle();_itemStyle=MakeItemStyle();
         _clock=new DispatcherTimer(DispatcherPriority.Background,Dispatcher){Interval=TimeSpan.FromMilliseconds(250)};
-        _clock.Tick+=(_,_)=>{if(IsVisible&&WindowState!=WindowState.Minimized)RefreshTransport();};
+        _clock.Tick+=(_,_)=>{CheckSleepDeadline();if(IsVisible&&WindowState!=WindowState.Minimized)RefreshTransport();};
         _saveTimer=new DispatcherTimer(DispatcherPriority.Background,Dispatcher){Interval=TimeSpan.FromMilliseconds(650)};
         _saveTimer.Tick+=(_,_)=>{_saveTimer.Stop();SaveSettings(false);};
         BuildContent();
         _audio.Changed+=(_,_)=>RefreshTransport();
-        _playlistOpen=_previewPlaylist&&!_previewEqualizer;
-        _eqOpen=_previewEqualizer;
+        _playlistOpen=_previewPlaylist&&!_previewEqualizer&&!_previewSleep;
+        _eqOpen=_previewEqualizer&&!_previewSleep;_sleepOpen=_previewSleep;
         ApplyCompact(preview?_previewCompact:_loaded.Compact,initial:true);
         RefreshTransport();
         Loaded+=(_,_)=>{if(!_preview)_clock.Start();};
@@ -166,6 +174,7 @@ public sealed class MainWindow : Window
         System.Windows.Controls.Panel.SetZIndex(_playlistPanel,3);
         _root.Children.Add(_playlistPanel);
         _eqPanel=BuildEqualizer();System.Windows.Controls.Panel.SetZIndex(_eqPanel,4);_root.Children.Add(_eqPanel);
+        _sleepPanel=BuildSleepPanel();System.Windows.Controls.Panel.SetZIndex(_sleepPanel,5);_root.Children.Add(_sleepPanel);
         Content=_root;
     }
 
@@ -258,14 +267,20 @@ public sealed class MainWindow : Window
         lcd.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
         lcd.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         lcd.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        lcd.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
         _source=Mono("",10,DisplayDim);
-        _source.TextTrimming=TextTrimming.CharacterEllipsis;lcd.Children.Add(_source);
+        _source.VerticalAlignment=VerticalAlignment.Center;_source.TextTrimming=TextTrimming.CharacterEllipsis;lcd.Children.Add(_source);
+        var modes=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        _shuffleButton=LCDMode("SHUF",ToggleShuffle,"Перемешивание очереди: переключить");modes.Children.Add(_shuffleButton);
+        _repeatButton=LCDMode("RPT OFF",CycleRepeat,"Повтор: выкл. / все / одна запись");modes.Children.Add(_repeatButton);
+        _sleepButton=LCDMode("SLEEP",ToggleSleepPanel,"Таймер сна · выключает музыку и звуки приложения");modes.Children.Add(_sleepButton);
+        Grid.SetColumn(modes,1);lcd.Children.Add(modes);
         _status=Mono("",10,DisplayDim);_status.TextTrimming=TextTrimming.CharacterEllipsis;
-        _status.MaxWidth=230;_status.HorizontalAlignment=HorizontalAlignment.Right;_status.Margin=new Thickness(10,0,0,0);
-        Grid.SetColumn(_status,1);lcd.Children.Add(_status);
+        _status.MaxWidth=175;_status.HorizontalAlignment=HorizontalAlignment.Right;_status.VerticalAlignment=VerticalAlignment.Center;_status.Margin=new Thickness(10,0,0,0);
+        Grid.SetColumn(_status,2);lcd.Children.Add(_status);
         _current=Txt("",21,DisplayInk,FontWeights.Normal);_current.FontFamily=new FontFamily("Segoe UI");
         _current.TextTrimming=TextTrimming.CharacterEllipsis;_current.Margin=new Thickness(0,3,0,3);
-        Grid.SetRow(_current,1);Grid.SetColumnSpan(_current,2);lcd.Children.Add(_current);
+        Grid.SetRow(_current,1);Grid.SetColumnSpan(_current,3);lcd.Children.Add(_current);
         var timeline=new Grid();
         timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(54)});
         timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
@@ -278,7 +293,7 @@ public sealed class MainWindow : Window
         Grid.SetColumn(_seek,1);timeline.Children.Add(_seek);
         _duration=Mono("—",11,DisplayInk);_duration.ToolTip="Оставшееся время";_duration.TextAlignment=TextAlignment.Right;
         _duration.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(_duration,2);timeline.Children.Add(_duration);
-        Grid.SetRow(timeline,2);Grid.SetColumnSpan(timeline,2);lcd.Children.Add(timeline);
+        Grid.SetRow(timeline,2);Grid.SetColumnSpan(timeline,3);lcd.Children.Add(timeline);
         content.Children.Add(new Border{Background=Gradient("#18130D","#0C0A08",90),
             BorderBrush=Ink("#4D3D2D"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(2),Padding=new Thickness(13,7,13,6),Child=lcd});
         var controls=new Grid{Margin=new Thickness(0,8,0,0)};
@@ -389,6 +404,111 @@ public sealed class MainWindow : Window
         if(_volumeText is not null)_volumeText.Text=$"{_audio.Volume*100:0}%";
     }
 
+    private static string NormalizeRepeat(string? mode)=>mode is "all" or "one"?mode:"off";
+    private Button LCDMode(string caption,Action action,string tooltip)
+    {
+        var b=Btn(caption,action,tooltip);b.FontFamily=MonoFace;b.FontSize=10;
+        b.MinHeight=20;b.Height=20;b.MinWidth=45;b.Padding=new Thickness(6,1,6,1);
+        b.Margin=new Thickness(3,0,0,0);b.Foreground=DisplayDim;b.Background=Ink("#261C13");
+        b.BorderBrush=Ink("#5A422D");return b;
+    }
+    private void ToggleShuffle()
+    {
+        if(_preview)return;_audio.Shuffle=!_audio.Shuffle;MarkDirty();RefreshTransport();
+    }
+    private void CycleRepeat()
+    {
+        if(_preview)return;_audio.RepeatMode=NormalizeRepeat(_audio.RepeatMode) switch{"off"=>"all","all"=>"one",_=>"off"};
+        MarkDirty();RefreshTransport();
+    }
+    private void UpdateMode(Button button,bool enabled)
+    {
+        button.Background=enabled?GoldDark:Ink("#261C13");
+        button.Foreground=enabled?DisplayInk:DisplayDim;
+        button.BorderBrush=enabled?Ink("#926235"):Ink("#5A422D");
+    }
+    private void RefreshModes()
+    {
+        if(_shuffleButton is null)return;
+        bool shuffle=_audio.Shuffle;_shuffleButton.Content=shuffle?"SHUF ON":"SHUF";
+        UpdateMode(_shuffleButton,shuffle);
+        AutomationProperties.SetName(_shuffleButton,shuffle?"Перемешивание включено":"Перемешивание выключено");
+        string repeat=NormalizeRepeat(_audio.RepeatMode);
+        _repeatButton.Content=repeat switch{"all"=>"RPT ALL","one"=>"RPT 1",_=>"RPT OFF"};
+        UpdateMode(_repeatButton,repeat!="off");
+        AutomationProperties.SetName(_repeatButton,repeat switch{"all"=>"Повтор всей очереди","one"=>"Повтор одной записи",_=>"Повтор выключен"});
+        RefreshSleep();
+    }
+    private FrameworkElement BuildSleepPanel()
+    {
+        var content=new StackPanel();
+        var top=new Grid{Margin=new Thickness(0,0,0,7)};
+        top.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        top.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var title=Txt("Таймер сна",18,TextInk,FontWeights.SemiBold);top.Children.Add(title);
+        var close=Btn("×",()=>{_sleepOpen=false;RefreshSleepVisibility();},"Закрыть настройки таймера");close.MinWidth=28;close.Padding=new Thickness(4,2,4,2);
+        Grid.SetColumn(close,1);top.Children.Add(close);content.Children.Add(top);
+        _sleepInfo=Mono("ВЫКЛЮЧЕН",12,DisplayInk);_sleepInfo.Margin=new Thickness(0,0,0,8);content.Children.Add(_sleepInfo);
+        var choices=new UniformGrid{Rows=1,Columns=4};
+        foreach(int duration in new[]{15,30,60,90})
+        {
+            int minutes=duration;
+            var option=Btn($"{minutes} мин",()=>StartSleep(minutes),$"Остановить звук приложения через {minutes} минут");
+            option.Margin=new Thickness(0,0,4,0);option.Padding=new Thickness(5,6,5,6);choices.Children.Add(option);
+        }
+        content.Children.Add(choices);
+        var description=Txt("По истечении времени музыка ставится на паузу, а звуки окружения выключаются. Только в этой сессии.",11,Dim);
+        description.TextWrapping=TextWrapping.Wrap;description.Margin=new Thickness(0,8,0,8);content.Children.Add(description);
+        _sleepCancel=Btn("Отменить таймер",CancelSleep,"Отменить таймер, не меняя состояние воспроизведения");
+        _sleepCancel.HorizontalAlignment=HorizontalAlignment.Right;_sleepCancel.Padding=new Thickness(8,5,8,5);content.Children.Add(_sleepCancel);
+        var frame=Card(content,new Thickness(12),3);frame.Width=302;frame.HorizontalAlignment=HorizontalAlignment.Right;
+        frame.VerticalAlignment=VerticalAlignment.Bottom;frame.Margin=new Thickness(0,0,20,180);frame.Visibility=Visibility.Collapsed;
+        return frame;
+    }
+    private void ToggleSleepPanel()
+    {
+        if(_preview)return;
+        if(_compact)ApplyCompact(false);
+        _sleepOpen=!_sleepOpen;
+        if(_sleepOpen){_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;_eqOpen=false;_playlistOpen=false;RefreshEqualizerVisibility();RefreshPlaylistVisibility();}
+        RefreshSleepVisibility();RefreshSleep();
+    }
+    private void RefreshSleepVisibility()
+    {
+        if(_sleepPanel is not null)_sleepPanel.Visibility=_sleepOpen&&!_compact?Visibility.Visible:Visibility.Collapsed;
+    }
+    private void StartSleep(int minutes)
+    {
+        if(_preview||minutes is not (15 or 30 or 60 or 90))return;
+        _sleepDeadline=Stopwatch.GetTimestamp()+checked((long)minutes*60*Stopwatch.Frequency);
+        _sleepOpen=false;RefreshSleepVisibility();RefreshSleep();
+        SetNotice($"Таймер сна: {minutes} мин · только Night Drive Radio");
+    }
+    private void CancelSleep()
+    {
+        if(_preview)return;
+        _sleepDeadline=null;RefreshSleep();SetNotice("Таймер сна отменён");
+    }
+    private void CheckSleepDeadline()
+    {
+        if(_preview||_sleepDeadline is not long deadline||Stopwatch.GetTimestamp()<deadline)return;
+        _sleepDeadline=null; // Clear first: Pause can synchronously publish a Changed event.
+        _ambience.Enabled=false;_audio.Pause();RefreshSleep();
+        SetNotice("Таймер сна завершён · музыка на паузе, фон выключен");
+        RefreshTransport();
+    }
+    private void RefreshSleep()
+    {
+        if(_sleepButton is null||_sleepInfo is null)return;
+        bool active=_sleepDeadline.HasValue;
+        int seconds=active?Math.Max(0,(int)Math.Ceiling((_sleepDeadline!.Value-Stopwatch.GetTimestamp())/(double)Stopwatch.Frequency)):0;
+        string time=$"{seconds/60:00}:{seconds%60:00}";
+        _sleepButton.Content=active?time:"SLEEP";UpdateMode(_sleepButton,active);
+        _sleepInfo.Text=active?$"ОСТАЛОСЬ  {time}":"ВЫКЛЮЧЕН";
+        _sleepCancel.IsEnabled=active;
+        AutomationProperties.SetName(_sleepButton,active?$"Таймер сна: осталось {seconds/60} минут":"Таймер сна выключен");
+    }
+
     private static double[] NormalizeEq(double[]? source)
     {
         var result=new double[10];
@@ -486,7 +606,7 @@ public sealed class MainWindow : Window
         if(_preview)return;
         if(_compact)ApplyCompact(false);
         _eqOpen=!_eqOpen;
-        if(_eqOpen){_playlistOpen=false;RefreshPlaylistVisibility();}
+        if(_eqOpen){_playlistOpen=false;_sleepOpen=false;RefreshSleepVisibility();RefreshPlaylistVisibility();}
         RefreshEqualizerVisibility();RefreshEqualizer();
     }
 
@@ -640,7 +760,7 @@ public sealed class MainWindow : Window
             if(!_volume.IsMouseCaptureWithin)_volume.Value=_audio.Volume;RefreshVolumeDial();
             RefreshAtmosphere();
             Active(_ambienceButton,_ambience.Enabled);_ambienceButton.Content=_ambience.Enabled?"Фон · вкл.":"Фон · выкл.";
-            Active(_showPlaylist,_playlistOpen);_compactButton.Content=_compact?"Развернуть":"Компактно";RefreshTracks();RefreshEqualizer();
+            Active(_showPlaylist,_playlistOpen);_compactButton.Content=_compact?"Развернуть":"Компактно";RefreshTracks();RefreshEqualizer();RefreshModes();
         }
         finally{_syncing=false;}
     }
@@ -772,7 +892,7 @@ public sealed class MainWindow : Window
     private void RefreshPlaylistVisibility()
     {
         _playlistPanel.Visibility=_playlistOpen&&!_compact?Visibility.Visible:Visibility.Collapsed;Active(_showPlaylist,_playlistOpen&&!_compact);
-        if(_playlistOpen&&!_compact&&_eqOpen){_eqOpen=false;RefreshEqualizerVisibility();}
+        if(_playlistOpen&&!_compact){if(_eqOpen){_eqOpen=false;RefreshEqualizerVisibility();}if(_sleepOpen){_sleepOpen=false;RefreshSleepVisibility();}}
     }
     private bool IsFavorite(RadioTrack t)=>_favorites.Contains(t.Source)||(!t.IsStream&&_favorites.Any(k=>string.Equals(k,t.Source,StringComparison.OrdinalIgnoreCase)));
     private void ToggleFavorite()
@@ -920,14 +1040,14 @@ public sealed class MainWindow : Window
         if(compact)
         {
             if(!initial){_restoreMax=WindowState==WindowState.Maximized;var restored=RestoreBounds;_fullWidth=restored.Width>800?restored.Width:Math.Max(800,Width);_fullHeight=restored.Height>480?restored.Height:Math.Max(480,Height);WindowState=WindowState.Normal;}
-            MinWidth=690;MinHeight=245;Width=790;Height=270;_playlistOpen=false;_eqOpen=false;
+            MinWidth=690;MinHeight=245;Width=790;Height=270;_playlistOpen=false;_eqOpen=false;_sleepOpen=false;
         }
         else if(!initial){MinWidth=800;MinHeight=480;Width=Math.Max(MinWidth,_fullWidth);Height=Math.Max(MinHeight,_fullHeight);if(_restoreMax)WindowState=WindowState.Maximized;}
         _compact=compact;_scene.Visibility=compact?Visibility.Collapsed:Visibility.Visible;_rain.MotionEnabled=!compact&&!_preview;
         _brandSub.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
         _scenePopup.IsOpen=false;_mixPopup.IsOpen=false;
         _root.Background=compact?Gradient("#252628","#101112",90):Back;
-        RefreshPlaylistVisibility();RefreshEqualizerVisibility();if(!initial)MarkDirty();RefreshTransport();
+        RefreshPlaylistVisibility();RefreshEqualizerVisibility();RefreshSleepVisibility();if(!initial)MarkDirty();RefreshTransport();
     }
 
     private void MarkDirty()
@@ -944,6 +1064,7 @@ public sealed class MainWindow : Window
                 LocalFiles=_audio.Tracks.Where(t=>!t.IsStream).Select(t=>t.Source).ToList(),
                 Stations=_audio.Tracks.Where(t=>t.IsStream).Select(t=>new StationSetting(t.Title,t.Source)).ToList(),
                 QueueOrder=_audio.Tracks.Select(t=>t.Source).ToList(),EqualizerGains=(double[])_eqGains.Clone(),
+                Shuffle=_audio.Shuffle,RepeatMode=NormalizeRepeat(_audio.RepeatMode),
                 Favorites=new HashSet<string>(_audio.Tracks.Where(IsFavorite).Select(t=>t.Source),StringComparer.Ordinal)};
             bool saved=next.Save();if(saved)_dirty=false;if(explicitRequest||!saved)SetNotice(saved?"Настройки сохранены локально":"Не удалось сохранить настройки");
         }
@@ -957,6 +1078,7 @@ public sealed class MainWindow : Window
     {
         if(e.Key==Key.S&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){SaveSettings(true);e.Handled=true;}
         else if(e.Key==Key.Escape&&(_scenePopup.IsOpen||_mixPopup.IsOpen)){_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;e.Handled=true;}
+        else if(e.Key==Key.Escape&&_sleepOpen){_sleepOpen=false;RefreshSleepVisibility();e.Handled=true;}
         else if(e.Key==Key.Escape&&_eqOpen){_eqOpen=false;RefreshEqualizerVisibility();e.Handled=true;}
         else if(e.Key==Key.Escape&&_playlistOpen){_playlistOpen=false;RefreshPlaylistVisibility();e.Handled=true;}
         else if(e.Key==Key.Space&&Keyboard.FocusedElement is not Button&&Keyboard.FocusedElement is not Slider&&Keyboard.FocusedElement is not Thumb&&Keyboard.FocusedElement is not ListBoxItem&&Keyboard.FocusedElement is not ListBox&&Keyboard.FocusedElement is not TextBox){_audio.Toggle();e.Handled=true;}

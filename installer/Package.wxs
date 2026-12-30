@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Night Drive Radio" Manufacturer="Night Drive Radio"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="{5CDE78F8-E4EA-4B04-926B-A65A86975D5D}"
+           Scope="perUser" InstallerVersion="500" Compressed="yes">
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Night Drive Radio is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Night Drive Radio" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProductMenuFolder" Name="Night Drive Radio">
+        <Component Id="StartMenuShortcut" Guid="{99425299-7689-5A5F-84A2-97A6BA3E2A62}">
+          <Shortcut Id="LaunchNightDriveRadio" Name="Night Drive Radio"
+                    Description="Open Night Drive Radio" Advertise="no"
+                    Target="[#$(var.AppFileId)]" WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveProductMenuFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\NightDriveRadio\MSI\Components"
+                         Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="MainFeature" Title="Night Drive Radio" Level="1">
+      <ComponentGroupRef Id="AppPayload" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

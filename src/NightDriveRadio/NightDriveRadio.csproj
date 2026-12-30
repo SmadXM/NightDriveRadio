@@ -8,7 +8,7 @@
     <RootNamespace>NightDriveRadio</RootNamespace>
     <AssemblyName>NightDriveRadio</AssemblyName>
     <StartupObject>NightDriveRadio.Program</StartupObject>
-    <Version>0.1.4</Version>
+    <Version>0.1.5</Version>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>

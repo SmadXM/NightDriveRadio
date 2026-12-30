@@ -22,6 +22,7 @@ internal static class Program
             bool previewPlaylist = false;
             bool previewCompact = false;
             bool previewEqualizer = false;
+            bool previewSleep = false;
             if (args.Length == 2 && string.Equals(
                     args[0], "--render", StringComparison.OrdinalIgnoreCase))
             {
@@ -42,6 +43,8 @@ internal static class Program
             {
                 destination = args[1]; previewEqualizer = true;
             }
+            else if (args.Length == 2 && string.Equals(args[0], "--render-sleep", StringComparison.OrdinalIgnoreCase))
+            { destination = args[1]; previewSleep = true; }
             else if (args.Length == 3 && string.Equals(
                          args[0], "--render-scene", StringComparison.OrdinalIgnoreCase)
                      && args[1] is ("rain-city" or "dry-ring" or "snow-quarter"))
@@ -53,7 +56,7 @@ internal static class Program
 
             try
             {
-                return RenderPreview(destination, sceneId, previewPlaylist, previewCompact, previewEqualizer);
+                return RenderPreview(destination, sceneId, previewPlaylist, previewCompact, previewEqualizer, previewSleep);
             }
             catch (Exception ex)
             {
@@ -70,7 +73,7 @@ internal static class Program
         return app.Run(window);
     }
 
-    private static int RenderPreview(string destination, string? sceneId = null, bool previewPlaylist = false, bool previewCompact = false, bool previewEqualizer = false)
+    private static int RenderPreview(string destination, string? sceneId = null, bool previewPlaylist = false, bool previewCompact = false, bool previewEqualizer = false, bool previewSleep = false)
     {
         int width = previewCompact ? 790 : 1600;
         int height = previewCompact ? 270 : 900;
@@ -79,7 +82,7 @@ internal static class Program
         // Preview mode must remain silent, inert and avoid loading/saving
         // user settings. Its window is never shown or activated.
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        var window = new MainWindow(preview: true, previewScene: sceneId, previewPlaylist: previewPlaylist, previewCompact: previewCompact, previewEqualizer: previewEqualizer);
+        var window = new MainWindow(preview: true, previewScene: sceneId, previewPlaylist: previewPlaylist, previewCompact: previewCompact, previewEqualizer: previewEqualizer, previewSleep: previewSleep);
         app.MainWindow = window;
 
         if (window.Content is not FrameworkElement content)

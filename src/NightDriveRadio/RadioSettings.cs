@@ -55,6 +55,8 @@ public sealed class RadioSettings
     public double[] EqualizerGains { get; set; } = new double[EqualizerBandCount];
     public bool Wipers { get; set; }
     public bool Compact { get; set; }
+    public bool Shuffle { get; set; }
+    public string RepeatMode { get; set; } = "off";
     public List<string> LocalFiles { get; set; } = new();
     public List<StationSetting> Stations { get; set; } = new();
     public HashSet<string> Favorites { get; set; } = new(StringComparer.Ordinal);
@@ -199,7 +201,9 @@ public sealed class RadioSettings
             RainSoundVolume = Clamp01(input.RainSoundVolume, .5),
             EqualizerGains = SanitizeEqualizerGains(input.EqualizerGains),
             Wipers = input.Wipers,
-            Compact = input.Compact
+            Compact = input.Compact,
+            Shuffle = input.Shuffle,
+            RepeatMode = NormalizeRepeatMode(input.RepeatMode)
         };
 
         // Windows local paths are compared case-insensitively. Preserve the spelling
@@ -260,6 +264,8 @@ public sealed class RadioSettings
         }
         return result;
     }
+
+    internal static string NormalizeRepeatMode(string? mode) => mode is "all" or "one" ? mode : "off";
 
     private static double ClampGain(double value)
         => double.IsFinite(value) ? Math.Clamp(value, -6.0, 6.0) : 0.0;
