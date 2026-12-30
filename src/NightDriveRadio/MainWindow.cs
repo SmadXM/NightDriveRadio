@@ -31,6 +31,7 @@ public sealed class MainWindow : Window
         new("snow-quarter","Зимняя улица","cockpit-snow.png","Тихий снег, холодный город",.35,true,.38,.59,.14)
     };
     private readonly bool _preview;
+    private readonly bool _previewPlaylist;
     private readonly string? _previewScene;
     private readonly RadioSettings _loaded;
     private readonly AudioController _audio=new();
@@ -49,7 +50,14 @@ public sealed class MainWindow : Window
     private Slider _rainSound=null!,_trafficSound=null!;
     private double _rainSoundVolume=.5,_trafficVolume=.18;
     private FrameworkElement _brandSub=null!,_playlistPanel=null!;
+    private sealed record QueueKey(string Source,bool IsStream);
+    private readonly List<(QueueKey Key,TextBlock State)> _queueStates=new();
+    private QueueKey? _selectedQueue;
+    private bool _favoritesOnly;
     private ListBox _playlist=null!;
+    private TextBox _searchBox=null!;
+    private TextBlock _searchHint=null!,_queueHint=null!;
+    private Button _allFilter=null!,_favoriteFilter=null!,_queuePlay=null!,_queueFavorite=null!,_queueUp=null!,_queueDown=null!,_queueRemove=null!;
     private TextBlock _time=null!,_current=null!,_source=null!,_status=null!,_elapsed=null!,
         _duration=null!,_volumeText=null!,_playlistCount=null!,_playlistEmpty=null!,_notice=null!;
     private Button _play=null!,_star=null!,_showPlaylist=null!,_rainButton=null!,
@@ -59,9 +67,9 @@ public sealed class MainWindow : Window
     private int _listCount=-1;
     private double _lastRain=.4,_fullWidth=1280,_fullHeight=790;
 
-    public MainWindow(bool preview=false,string? previewScene=null)
+    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false)
     {
-        _preview=preview;_previewScene=previewScene;
+        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;
         Title="Night Drive Radio · ночной эфир";
         FontFamily=new FontFamily("Segoe UI"); FontSize=13; Foreground=TextInk; Background=Back;
         SnapsToDevicePixels=true; UseLayoutRounding=true;
@@ -74,9 +82,12 @@ public sealed class MainWindow : Window
         _favorites=new HashSet<string>(_loaded.Favorites??new(),StringComparer.Ordinal);
         _audio.Volume=_loaded.Volume;
         if(!preview)
+            _audio.RestorePlaylist(_loaded);
+        else if(_previewPlaylist)
         {
-            _audio.AddFiles(_loaded.LocalFiles);
-            foreach(var station in _loaded.Stations) _audio.AddStream(station.Title,station.Url);
+            // Real app-owned ambient assets, metadata-only, never opened or played in a preview.
+            _audio.AddFiles(new[]{Path.Combine(AppContext.BaseDirectory,"assets","rain.wav"),Path.Combine(AppContext.BaseDirectory,"assets","traffic.wav")});
+            if(_audio.Current is { } first)_selectedQueue=KeyOf(first);
         }
         // Environment audio remains off until the user's explicit toggle; settings are never autoplayed.
         _rainSoundVolume=Clamp01(_loaded.RainSoundVolume,.5);
@@ -89,6 +100,7 @@ public sealed class MainWindow : Window
         _saveTimer.Tick+=(_,_)=>{_saveTimer.Stop();SaveSettings(false);};
         BuildContent();
         _audio.Changed+=(_,_)=>RefreshTransport();
+        _playlistOpen=_previewPlaylist;
         ApplyCompact(!preview&&_loaded.Compact,initial:true);
         RefreshTransport();
         Loaded+=(_,_)=>{if(!_preview)_clock.Start();};
@@ -257,18 +269,78 @@ public sealed class MainWindow : Window
 
     private FrameworkElement BuildPlaylist()
     {
-        var body=new Grid();body.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});body.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});body.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
-        var head=new Grid{Margin=new Thickness(0,0,0,11)};head.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});head.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-        var heading=new StackPanel();heading.Children.Add(Txt("ПЛЕЙЛИСТ",11,Gold,FontWeights.Bold));_playlistCount=Txt("",12,Dim);_playlistCount.Margin=new Thickness(0,4,0,0);heading.Children.Add(_playlistCount);head.Children.Add(heading);
-        var close=Btn("×",()=>{_playlistOpen=false;RefreshPlaylistVisibility();},"Закрыть список");close.MinWidth=31;close.Padding=new Thickness(5,1,5,1);close.FontSize=19;Grid.SetColumn(close,1);head.Children.Add(close);body.Children.Add(head);
+        var body=new Grid();
+        body.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        body.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        body.RowDefinitions.Add(new RowDefinition{Height=new GridLength(1,GridUnitType.Star)});
+        body.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+
+        var head=new Grid{Margin=new Thickness(0,0,0,11)};
+        head.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        head.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var heading=new StackPanel();heading.Children.Add(Txt("ПЛЕЙЛИСТ",11,Gold,FontWeights.Bold));
+        _playlistCount=Txt("",12,Dim);_playlistCount.Margin=new Thickness(0,4,0,0);heading.Children.Add(_playlistCount);head.Children.Add(heading);
+        var headActions=new StackPanel{Orientation=Orientation.Horizontal};
+        var folder=Btn("+ Папка",AddFolderDialog,"Импортировать только аудио из выбранной папки, без подпапок");
+        folder.Margin=new Thickness(0,0,5,0);headActions.Children.Add(folder);
+        var close=Btn("×",()=>{_playlistOpen=false;RefreshPlaylistVisibility();},"Закрыть список");
+        close.MinWidth=31;close.Padding=new Thickness(5,1,5,1);close.FontSize=19;headActions.Children.Add(close);
+        Grid.SetColumn(headActions,1);head.Children.Add(headActions);body.Children.Add(head);
+
+        var filterBox=new StackPanel{Margin=new Thickness(0,0,0,9)};
+        var search=new Grid();_searchBox=InputBox();_searchBox.MaxLength=160;_searchBox.ToolTip="Поиск только по названию записи";
+        _searchBox.Padding=new Thickness(9,5,9,5);search.Children.Add(_searchBox);
+        _searchHint=Txt("Поиск по названию",12,Dim);_searchHint.IsHitTestVisible=false;
+        _searchHint.VerticalAlignment=VerticalAlignment.Center;_searchHint.Margin=new Thickness(10,0,0,0);search.Children.Add(_searchHint);filterBox.Children.Add(search);
+        var filters=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,7,0,0)};
+        _allFilter=Btn("Все",()=>SetQueueFilter(false),"Весь плейлист");
+        _allFilter.Padding=new Thickness(13,5,13,5);filters.Children.Add(_allFilter);
+        _favoriteFilter=Btn("★ Избранное",()=>SetQueueFilter(true),"Показать только избранное");
+        _favoriteFilter.Margin=new Thickness(5,0,0,0);_favoriteFilter.Padding=new Thickness(13,5,13,5);filters.Children.Add(_favoriteFilter);
+        filterBox.Children.Add(filters);Grid.SetRow(filterBox,1);body.Children.Add(filterBox);
+
         var listArea=new Grid();_playlist=new ListBox{Background=Brushes.Transparent,BorderThickness=new Thickness(0),Foreground=TextInk,ItemContainerStyle=_itemStyle,HorizontalContentAlignment=HorizontalAlignment.Stretch};
-        ScrollViewer.SetHorizontalScrollBarVisibility(_playlist,ScrollBarVisibility.Disabled);ScrollViewer.SetVerticalScrollBarVisibility(_playlist,ScrollBarVisibility.Auto);
-        _playlist.SelectionChanged+=(_,_)=>{if(!_syncing&&_playlist.SelectedIndex>=0)_audio.Select(_playlist.SelectedIndex,play:false);};
-        _playlist.MouseDoubleClick+=(_,e)=>{if(e.OriginalSource is DependencyObject d&&ItemsControl.ContainerFromElement(_playlist,d) is ListBoxItem item){int i=_playlist.ItemContainerGenerator.IndexFromContainer(item);if(i>=0)_audio.Select(i,play:true);}};
+        ScrollViewer.SetHorizontalScrollBarVisibility(_playlist,ScrollBarVisibility.Disabled);
+        ScrollViewer.SetVerticalScrollBarVisibility(_playlist,ScrollBarVisibility.Auto);
+        // Click selects a row for queue editing only. Transport remains independent.
+        _playlist.SelectionChanged+=(_,_)=>
+        {
+            if(_syncing)return;
+            _selectedQueue=(_playlist.SelectedItem as ListBoxItem)?.Tag as QueueKey;
+            RefreshQueueActions();
+        };
+        _playlist.MouseDoubleClick+=(_,e)=>
+        {
+            if(_preview)return;
+            if(e.OriginalSource is DependencyObject d&&ItemsControl.ContainerFromElement(_playlist,d) is ListBoxItem item
+                && item.Tag is QueueKey key)
+            {
+                int i=FindQueueIndex(key);if(i>=0)_audio.Select(i,play:true);
+            }
+        };
         listArea.Children.Add(_playlist);
-        _playlistEmpty=Txt("Пока пусто.\nДобавь свои файлы или прямую ссылку\nна радиостанцию.",13,Dim);_playlistEmpty.TextAlignment=TextAlignment.Center;_playlistEmpty.VerticalAlignment=VerticalAlignment.Center;_playlistEmpty.HorizontalAlignment=HorizontalAlignment.Center;_playlistEmpty.LineHeight=20;_playlistEmpty.IsHitTestVisible=false;listArea.Children.Add(_playlistEmpty);Grid.SetRow(listArea,1);body.Children.Add(listArea);
-        var hint=Txt("Двойной клик — играть",10,Dim);hint.Margin=new Thickness(2,10,0,0);Grid.SetRow(hint,2);body.Children.Add(hint);
-        var card=Card(body,new Thickness(13),13);card.Width=306;card.Height=325;card.VerticalAlignment=VerticalAlignment.Bottom;card.HorizontalAlignment=HorizontalAlignment.Right;card.Margin=new Thickness(0,0,23,194);card.Visibility=Visibility.Collapsed;return card;
+        _playlistEmpty=Txt("Пока пусто.\nДобавь музыку или свою станцию.",13,Dim);
+        _playlistEmpty.TextAlignment=TextAlignment.Center;_playlistEmpty.VerticalAlignment=VerticalAlignment.Center;
+        _playlistEmpty.HorizontalAlignment=HorizontalAlignment.Center;_playlistEmpty.LineHeight=20;_playlistEmpty.IsHitTestVisible=false;
+        listArea.Children.Add(_playlistEmpty);Grid.SetRow(listArea,2);body.Children.Add(listArea);
+
+        var footer=new StackPanel{Margin=new Thickness(0,9,0,0)};
+        var buttons=new StackPanel{Orientation=Orientation.Horizontal};
+        _queuePlay=Btn("▶",PlaySelectedQueue,"Явно включить выбранную запись");_queuePlay.MinWidth=34;_queuePlay.Padding=new Thickness(7,6,7,6);buttons.Children.Add(_queuePlay);
+        _queueFavorite=Btn("☆",ToggleSelectedFavorite,"Избранное для выбранной записи");_queueFavorite.MinWidth=34;_queueFavorite.FontSize=16;_queueFavorite.Padding=new Thickness(7,4,7,4);_queueFavorite.Margin=new Thickness(4,0,0,0);buttons.Children.Add(_queueFavorite);
+        _queueUp=Btn("↑",()=>MoveSelectedQueue(-1),"Переместить выше в полном списке");_queueUp.MinWidth=34;_queueUp.Padding=new Thickness(7,6,7,6);_queueUp.Margin=new Thickness(4,0,0,0);buttons.Children.Add(_queueUp);
+        _queueDown=Btn("↓",()=>MoveSelectedQueue(1),"Переместить ниже в полном списке");_queueDown.MinWidth=34;_queueDown.Padding=new Thickness(7,6,7,6);_queueDown.Margin=new Thickness(4,0,0,0);buttons.Children.Add(_queueDown);
+        _queueRemove=Btn("Удалить",RemoveSelectedQueue,"Убрать выбранную запись из плейлиста, не удаляя файл");
+        _queueRemove.Margin=new Thickness(4,0,0,0);buttons.Children.Add(_queueRemove);footer.Children.Add(buttons);
+        _queueHint=Txt("",10,Dim);_queueHint.TextWrapping=TextWrapping.Wrap;_queueHint.Margin=new Thickness(2,7,0,0);footer.Children.Add(_queueHint);
+        Grid.SetRow(footer,3);body.Children.Add(footer);
+        _searchBox.TextChanged+=(_,_)=>{_searchHint.Visibility=string.IsNullOrEmpty(_searchBox.Text)?Visibility.Visible:Visibility.Collapsed;InvalidateQueue();};
+
+        var card=Card(body,new Thickness(13),13);card.Width=328;card.Height=430;
+        card.VerticalAlignment=VerticalAlignment.Bottom;card.HorizontalAlignment=HorizontalAlignment.Right;
+        card.Margin=new Thickness(0,0,23,194);card.Visibility=Visibility.Collapsed;
+        _root.SizeChanged+=(_,e)=>{card.Height=Math.Clamp(e.NewSize.Height-222,218,430);};
+        return card;
     }
 
 
@@ -280,8 +352,8 @@ public sealed class MainWindow : Window
         {
             _time.Text=DateTime.Now.ToString("HH:mm");
             var item=_audio.Current;
-            _current.Text=item?.Title??"Твоя музыка";
-            _source.Text=item is null?"Локальные записи / свои станции":item.IsStream?"ИНТЕРНЕТ-РАДИО · твоя станция":"ЛОКАЛЬНАЯ ЗАПИСЬ";
+            _current.Text=item is null?"Твоя музыка":DisplayTitle(item);
+            _source.Text=item is null?"Локальные записи / свои станции":item.IsStream?"ИНТЕРНЕТ-РАДИО · твоя станция":_previewPlaylist?"СОБСТВЕННЫЙ ТЕСТОВЫЙ ФОН":"ЛОКАЛЬНАЯ ЗАПИСЬ";
             _status.Text=_audio.Status;_status.Foreground=_audio.IsPlaying?Gold:Dim;
             _play.Content=_audio.IsPlaying?"Ⅱ":"▶";_play.IsEnabled=_previous.IsEnabled=_next.IsEnabled=_audio.Tracks.Count>0;
             _star.IsEnabled=item is not null;bool favorite=item is not null&&IsFavorite(item);_star.Content=favorite?"★":"☆";Active(_star,favorite);
@@ -296,28 +368,122 @@ public sealed class MainWindow : Window
         finally{_syncing=false;}
     }
 
+    private static QueueKey KeyOf(RadioTrack t)=>new(t.Source,t.IsStream);
+    private static bool SameKey(QueueKey? a,QueueKey? b)=>a is not null&&b is not null&&a.IsStream==b.IsStream
+        &&string.Equals(a.Source,b.Source,a.IsStream?StringComparison.Ordinal:StringComparison.OrdinalIgnoreCase);
+    private int FindQueueIndex(QueueKey? key)
+    {
+        if(key is null)return -1;
+        var tracks=_audio.Tracks;
+        for(int i=0;i<tracks.Count;i++)if(SameKey(key,KeyOf(tracks[i])))return i;
+        return -1;
+    }
+    private int SelectedQueueIndex()=>FindQueueIndex((_playlist.SelectedItem as ListBoxItem)?.Tag as QueueKey);
+    private string DisplayTitle(RadioTrack track)
+    {
+        if(_previewPlaylist&&!track.IsStream)
+        {
+            string file=Path.GetFileName(track.Source);
+            if(string.Equals(file,"rain.wav",StringComparison.OrdinalIgnoreCase))return "Дождь — тестовый фон";
+            if(string.Equals(file,"traffic.wav",StringComparison.OrdinalIgnoreCase))return "Дорога — тестовый фон";
+        }
+        return track.Title;
+    }
+    private bool IsQueueFiltered=>_favoritesOnly||!string.IsNullOrWhiteSpace(_searchBox.Text);
+    private void InvalidateQueue(){_listCount=-1;RefreshTransport();}
+    private void SetQueueFilter(bool favorites){_favoritesOnly=favorites;InvalidateQueue();}
+
     private void RefreshTracks()
     {
         var tracks=_audio.Tracks;
         if(_listCount!=tracks.Count)
         {
-            _listCount=tracks.Count;_playlist.Items.Clear();
+            _listCount=tracks.Count;_playlist.Items.Clear();_queueStates.Clear();
+            string query=_searchBox.Text.Trim();int selected=-1,shown=0;
             for(int i=0;i<tracks.Count;i++)
             {
-                var t=tracks[i];var row=new Grid{Margin=new Thickness(2,1,2,1)};
+                var t=tracks[i];var key=KeyOf(t);string titleText=DisplayTitle(t);bool favorite=IsFavorite(t);
+                if((_favoritesOnly&&!favorite)||(query.Length>0&&!titleText.Contains(query,StringComparison.OrdinalIgnoreCase)))continue;
+                var row=new Grid{Margin=new Thickness(2,1,2,1)};
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
                 var code=Txt($"{i+1:00}",10,Dim,FontWeights.SemiBold);code.Margin=new Thickness(0,0,9,0);code.VerticalAlignment=VerticalAlignment.Center;row.Children.Add(code);
-                var detail=new StackPanel();var title=Txt(t.Title,13,TextInk,FontWeights.SemiBold);title.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(title);
-                detail.Children.Add(Txt(t.IsStream?"СТАНЦИЯ":"ФАЙЛ",9,Dim,FontWeights.SemiBold));Grid.SetColumn(detail,1);row.Children.Add(detail);
-                if(IsFavorite(t)){var star=Txt("★",13,Gold);star.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(star,2);row.Children.Add(star);}
-                _playlist.Items.Add(new ListBoxItem{Content=row,Style=_itemStyle,HorizontalContentAlignment=HorizontalAlignment.Stretch,ToolTip=t.Title});
+                var detail=new StackPanel();var title=Txt(titleText,13,TextInk,FontWeights.SemiBold);title.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(title);
+                var state=Txt(t.IsStream?"СТАНЦИЯ":"ФАЙЛ",9,Dim,FontWeights.SemiBold);state.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(state);
+                Grid.SetColumn(detail,1);row.Children.Add(detail);
+                if(favorite){var star=Txt("★",13,Gold);star.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(star,2);row.Children.Add(star);}
+                _queueStates.Add((key,state));
+                if(SameKey(key,_selectedQueue))selected=shown;
+                _playlist.Items.Add(new ListBoxItem{Tag=key,Content=row,Style=_itemStyle,HorizontalContentAlignment=HorizontalAlignment.Stretch,ToolTip=titleText});shown++;
             }
+            _playlist.SelectedIndex=selected;
+            _playlistCount.Text=IsQueueFiltered?$"{shown} из {tracks.Count} источников":$"{tracks.Count} источников · очередь";
+            _playlistEmpty.Text=tracks.Count==0?"Пока пусто.\nДобавь музыку или свою станцию.":"Нет записей по запросу.\nИзмени поиск или фильтр.";
+            _playlistEmpty.Visibility=shown==0?Visibility.Visible:Visibility.Collapsed;
         }
-        if(_playlist.SelectedIndex!=_audio.CurrentIndex)_playlist.SelectedIndex=_audio.CurrentIndex;
-        _playlistCount.Text=$"Источников: {tracks.Count}";
-        _playlistEmpty.Visibility=tracks.Count==0?Visibility.Visible:Visibility.Collapsed;
+
+        // Do not move the editing selection when playback/selection changes elsewhere.
+        var current=_audio.Current is { } track?KeyOf(track):null;
+        foreach(var row in _queueStates)
+        {
+            string kind=row.Key.IsStream?"СТАНЦИЯ":"ФАЙЛ";
+            bool isCurrent=SameKey(row.Key,current);
+            if(isCurrent)
+            {
+                if(!row.Key.IsStream&&_audio.Status=="Файл больше не доступен")
+                    row.State.Text=kind+"  ·  НЕДОСТУПЕН";
+                else if(_audio.IsPlaying)
+                    row.State.Text=kind+(_audio.Status=="Воспроизведение"||_audio.Status=="Станция в эфире"?"  ·  ИГРАЕТ":"  ·  ПОДКЛЮЧЕНИЕ");
+                else row.State.Text=kind+"  ·  ТЕКУЩИЙ";
+                row.State.Foreground=Gold;
+            }
+            else{row.State.Text=kind;row.State.Foreground=Dim;}
+        }
+        Active(_allFilter,!_favoritesOnly);Active(_favoriteFilter,_favoritesOnly);RefreshQueueActions();
+    }
+    private void RefreshQueueActions()
+    {
+        int i=SelectedQueueIndex();bool selected=i>=0;
+        _queuePlay.IsEnabled=selected;_queueFavorite.IsEnabled=selected;_queueRemove.IsEnabled=selected;
+        bool reorder=selected&&!IsQueueFiltered;
+        _queueUp.IsEnabled=reorder&&i>0;_queueDown.IsEnabled=reorder&&i<_audio.Tracks.Count-1;
+        bool favorite=selected&&IsFavorite(_audio.Tracks[i]);_queueFavorite.Content=favorite?"★":"☆";Active(_queueFavorite,favorite);
+        _queueHint.Text=IsQueueFiltered?"Порядок меняется только во всём списке.":"Клик — выбор, двойной клик — играть.";
+    }
+    private void PlaySelectedQueue()
+    {
+        if(_preview)return;int i=SelectedQueueIndex();if(i>=0)_audio.Select(i,play:true);
+    }
+    private void ToggleSelectedFavorite()
+    {
+        if(_preview)return;int i=SelectedQueueIndex();if(i>=0)ToggleFavorite(_audio.Tracks[i]);
+    }
+    private void MoveSelectedQueue(int delta)
+    {
+        if(_preview||IsQueueFiltered)return;
+        int from=SelectedQueueIndex(),to=from+delta;
+        if(from<0||to<0||to>=_audio.Tracks.Count)return;
+        _listCount=-1;
+        if(_audio.Move(from,to)){MarkDirty();SetNotice("Порядок очереди изменён");}
+        InvalidateQueue();
+    }
+    private void RemoveSelectedQueue()
+    {
+        if(_preview)return;int i=SelectedQueueIndex();if(i<0)return;
+        var track=_audio.Tracks[i];var key=KeyOf(track);
+        if(i==_audio.CurrentIndex&&_audio.IsPlaying)
+        {
+            if(MessageBox.Show(this,$"Убрать «{DisplayTitle(track)}» из очереди и остановить эту запись?\nФайл или источник не будут удалены.","Очередь",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
+            i=FindQueueIndex(key);if(i<0)return;
+        }
+        _listCount=-1;_selectedQueue=null;
+        if(_audio.RemoveAt(i))
+        {
+            _favorites.RemoveWhere(source=>!_audio.Tracks.Any(t=>string.Equals(t.Source,source,t.IsStream?StringComparison.Ordinal:StringComparison.OrdinalIgnoreCase)));
+            MarkDirty();SetNotice("Запись убрана из очереди · файл не изменён");
+        }
+        InvalidateQueue();
     }
 
     private void TogglePlaylist()
@@ -331,7 +497,11 @@ public sealed class MainWindow : Window
     private bool IsFavorite(RadioTrack t)=>_favorites.Contains(t.Source)||(!t.IsStream&&_favorites.Any(k=>string.Equals(k,t.Source,StringComparison.OrdinalIgnoreCase)));
     private void ToggleFavorite()
     {
-        if(_audio.Current is not { } track)return;
+        if(_preview||_audio.Current is not { } track)return;
+        ToggleFavorite(track);
+    }
+    private void ToggleFavorite(RadioTrack track)
+    {
         if(IsFavorite(track))
         {
             _favorites.RemoveWhere(k=>track.IsStream?string.Equals(k,track.Source,StringComparison.Ordinal):string.Equals(k,track.Source,StringComparison.OrdinalIgnoreCase));SetNotice("Убрано из избранного");
@@ -349,7 +519,46 @@ public sealed class MainWindow : Window
         var files=new List<string>();int available=Math.Max(0,500-_audio.Tracks.Count(t=>!t.IsStream));
         foreach(var name in dialog.FileNames){if(files.Count>=available)break;if(RadioSettings.TryNormalizeLocalFile(name,out string path))files.Add(path);}
         if(files.Count==0){SetNotice("Новых допустимых аудиофайлов нет");return;}
-        _audio.AddFiles(files);MarkDirty();if(!_compact){_playlistOpen=true;RefreshPlaylistVisibility();}
+        int before=_audio.Tracks.Count;
+        _audio.AddFiles(files);
+        if(_audio.Tracks.Count>before)MarkDirty();
+        if(!_compact){_playlistOpen=true;RefreshPlaylistVisibility();}
+    }
+    private void AddFolderDialog()
+    {
+        if(_preview)return;
+        int capacity=Math.Max(0,500-_audio.Tracks.Count(t=>!t.IsStream));
+        if(capacity==0){SetNotice("Предел локального плейлиста — 500 записей");return;}
+        var dialog=new OpenFolderDialog{Title="Импорт локальной папки (без подпапок)",Multiselect=false};
+        if(dialog.ShowDialog(this)!=true)return;
+        try
+        {
+            string folder=Path.GetFullPath(dialog.FolderName);
+            if(folder.Length<3||!char.IsAsciiLetter(folder[0])||folder[1]!=':'||
+                !Directory.Exists(folder)||new DriveInfo(Path.GetPathRoot(folder)!).DriveType==DriveType.Network||
+                (File.GetAttributes(folder)&FileAttributes.ReparsePoint)!=0)
+            {SetNotice("Выбери обычную локальную папку");return;}
+            var known=new HashSet<string>(_audio.Tracks.Where(t=>!t.IsStream).Select(t=>t.Source),StringComparer.OrdinalIgnoreCase);
+            var options=new EnumerationOptions{RecurseSubdirectories=false,IgnoreInaccessible=true,
+                AttributesToSkip=FileAttributes.ReparsePoint|FileAttributes.System|FileAttributes.Hidden};
+            var candidates=new List<string>();
+            int checkedFiles=0;bool capped=false;
+            foreach(string name in Directory.EnumerateFiles(folder,"*",options))
+            {
+                if(++checkedFiles>5000){capped=true;break;}
+                if(RadioSettings.TryNormalizeLocalFile(name,out string path)&&known.Add(path))candidates.Add(path);
+            }
+            var files=candidates.OrderBy(p=>Path.GetFileName(p),StringComparer.OrdinalIgnoreCase).Take(capacity).ToArray();
+            int before=_audio.Tracks.Count;
+            _audio.AddFiles(files);
+            int added=_audio.Tracks.Count-before;
+            if(added>0)MarkDirty();
+            SetNotice(added>0?$"Из папки добавлено: {added}"+(capped?" · просмотр ограничен 5000 файлами":""):
+                "В папке нет новых допустимых аудиофайлов"+(capped?" среди первых 5000":""));
+            if(!_compact){_playlistOpen=true;RefreshPlaylistVisibility();}
+        }
+        catch(Exception ex) when(ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {SetNotice("Не удалось прочитать выбранную папку");}
     }
     private void AddStationDialog()
     {
@@ -452,9 +661,10 @@ public sealed class MainWindow : Window
         {
             var next=new RadioSettings{Volume=_audio.Volume,RainIntensity=_rain.RainIntensity,Wipers=_rain.Wipers,Compact=_compact,
                 SceneId=_currentScene.Id,RainSoundVolume=_rainSoundVolume,TrafficVolume=_trafficVolume,
-                LocalFiles=_loaded.LocalFiles.Concat(_audio.Tracks.Where(t=>!t.IsStream).Select(t=>t.Source)).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-                Stations=_loaded.Stations.Concat(_audio.Tracks.Where(t=>t.IsStream).Select(t=>new StationSetting(t.Title,t.Source))).DistinctBy(t=>t.Url,StringComparer.Ordinal).ToList(),
-                Favorites=new HashSet<string>(_favorites,StringComparer.Ordinal)};
+                LocalFiles=_audio.Tracks.Where(t=>!t.IsStream).Select(t=>t.Source).ToList(),
+                Stations=_audio.Tracks.Where(t=>t.IsStream).Select(t=>new StationSetting(t.Title,t.Source)).ToList(),
+                QueueOrder=_audio.Tracks.Select(t=>t.Source).ToList(),
+                Favorites=new HashSet<string>(_audio.Tracks.Where(IsFavorite).Select(t=>t.Source),StringComparer.Ordinal)};
             bool saved=next.Save();if(saved)_dirty=false;if(explicitRequest||!saved)SetNotice(saved?"Настройки сохранены локально":"Не удалось сохранить настройки");
         }
         catch{SetNotice("Не удалось сохранить настройки");}
@@ -468,7 +678,7 @@ public sealed class MainWindow : Window
         if(e.Key==Key.S&&(Keyboard.Modifiers&ModifierKeys.Control)!=0){SaveSettings(true);e.Handled=true;}
         else if(e.Key==Key.Escape&&(_scenePopup.IsOpen||_mixPopup.IsOpen)){_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;e.Handled=true;}
         else if(e.Key==Key.Escape&&_playlistOpen){_playlistOpen=false;RefreshPlaylistVisibility();e.Handled=true;}
-        else if(e.Key==Key.Space&&Keyboard.FocusedElement is not Button&&Keyboard.FocusedElement is not Slider&&Keyboard.FocusedElement is not Thumb&&Keyboard.FocusedElement is not ListBoxItem&&Keyboard.FocusedElement is not ListBox){_audio.Toggle();e.Handled=true;}
+        else if(e.Key==Key.Space&&Keyboard.FocusedElement is not Button&&Keyboard.FocusedElement is not Slider&&Keyboard.FocusedElement is not Thumb&&Keyboard.FocusedElement is not ListBoxItem&&Keyboard.FocusedElement is not ListBox&&Keyboard.FocusedElement is not TextBox){_audio.Toggle();e.Handled=true;}
     }
     private static BitmapImage? LoadCockpit(SceneChoice scene)
     {
@@ -563,6 +773,7 @@ public sealed class MainWindow : Window
     private static Brush Ink(string value){var b=new SolidColorBrush((Color)ColorConverter.ConvertFromString(value)!);b.Freeze();return b;}
     private static Brush Gradient(string a,string b,double angle)=>new LinearGradientBrush((Color)ColorConverter.ConvertFromString(a)!,(Color)ColorConverter.ConvertFromString(b)!,angle);
 }
+
 
 
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Windows.Media;
 
@@ -14,6 +15,10 @@ public sealed record RadioTrack(string Title, string Source, bool IsStream = fal
 /// </summary>
 public sealed class AudioController : IDisposable
 {
+    private const int MaxLocalFiles = 500;
+    private const int MaxStations = 100;
+    private const int MaxTitleLength = 120;
+
     private readonly List<RadioTrack> _tracks = new();
     private readonly IReadOnlyList<RadioTrack> _readOnlyTracks;
     private MediaPlayer? _player;
@@ -81,6 +86,74 @@ public sealed class AudioController : IDisposable
         }
     }
 
+    /// <summary>
+    /// Restore playlist metadata, including unavailable local files, without probing
+    /// media paths or opening any player. A later explicit playback checks availability.
+    /// </summary>
+    public void RestorePlaylist(RadioSettings settings)
+    {
+        if (_disposed || settings is null) return;
+
+        var local = new List<RadioTrack>();
+        var stations = new List<RadioTrack>();
+        var localByPath = new Dictionary<string, RadioTrack>(StringComparer.OrdinalIgnoreCase);
+        var stationsByUrl = new Dictionary<string, RadioTrack>(StringComparer.Ordinal);
+
+        foreach (var rawPath in settings.LocalFiles ?? new List<string>())
+        {
+            if (local.Count >= MaxLocalFiles) break;
+            if (!RadioSettings.TryNormalizeLocalFile(rawPath, out var path)) continue;
+            var track = new RadioTrack(LocalTitle(path), path);
+            if (!localByPath.TryAdd(path, track)) continue;
+            local.Add(track);
+        }
+
+        foreach (var station in settings.Stations ?? new List<StationSetting>())
+        {
+            if (stations.Count >= MaxStations) break;
+            if (station is null || !RadioSettings.TryNormalizeStationUrl(station.Url, out var url))
+                continue;
+            var uri = new Uri(url, UriKind.Absolute);
+            var track = new RadioTrack(StationTitle(station.Title, uri.Host), url, true);
+            if (!stationsByUrl.TryAdd(url, track)) continue;
+            stations.Add(track);
+        }
+
+        var restored = new List<RadioTrack>(local.Count + stations.Count);
+
+        // Only sources already validated in the two source lists can enter the queue.
+        // Removal from these lookup dictionaries both resolves aliases and deduplicates
+        // repeated queue entries, without changing the saved original spelling.
+        foreach (var source in settings.QueueOrder ?? new List<string>())
+        {
+            if (localByPath.Count == 0 && stationsByUrl.Count == 0) break;
+            if (RadioSettings.TryNormalizeLocalFile(source, out var path))
+            {
+                if (localByPath.Remove(path, out var track)) restored.Add(track);
+            }
+            else if (RadioSettings.TryNormalizeStationUrl(source, out var url))
+            {
+                if (stationsByUrl.Remove(url, out var track)) restored.Add(track);
+            }
+        }
+
+        // Old settings omitted order; partially specified order should never drop
+        // valid entries. Append each omitted source in its original list order.
+        foreach (var track in local)
+            if (localByPath.Remove(track.Source)) restored.Add(track);
+        foreach (var track in stations)
+            if (stationsByUrl.Remove(track.Source)) restored.Add(track);
+
+        ReleasePlayer();
+        _tracks.Clear();
+        _tracks.AddRange(restored);
+        _currentIndex = _tracks.Count == 0 ? -1 : 0;
+        _status = _tracks.Count == 0
+            ? "Добавь музыку или свою радиостанцию"
+            : $"Плейлист восстановлен: {_tracks.Count} · нажми Play";
+        Notify();
+    }
+
     /// <summary>Add files explicitly selected by the user. Skips inaccessible or duplicate paths.</summary>
     public void AddFiles(IEnumerable<string> files)
     {
@@ -92,7 +165,7 @@ public sealed class AudioController : IDisposable
 
         foreach (var candidate in files)
         {
-            if (!TryLocalFile(candidate, out string path))
+            if (known.Count >= MaxLocalFiles || !TryLocalFile(candidate, out string path))
             {
                 skipped++;
                 continue;
@@ -104,8 +177,7 @@ public sealed class AudioController : IDisposable
                 continue;
             }
 
-            string title = Path.GetFileNameWithoutExtension(path);
-            _tracks.Add(new RadioTrack(string.IsNullOrWhiteSpace(title) ? Path.GetFileName(path) : title, path));
+            _tracks.Add(new RadioTrack(LocalTitle(path), path));
             added++;
         }
 
@@ -115,6 +187,7 @@ public sealed class AudioController : IDisposable
         if (!_playing)
             _status = added > 0
                 ? $"Добавлено: {added}" + (skipped > 0 ? $" · пропущено: {skipped}" : "")
+                : known.Count >= MaxLocalFiles ? "Лимит локальных файлов: 500"
                 : "Новых доступных файлов нет";
         Notify();
     }
@@ -123,37 +196,85 @@ public sealed class AudioController : IDisposable
     public bool AddStream(string title, string url)
     {
         if (_disposed) return false;
-        if (string.IsNullOrWhiteSpace(url) || url.Length > 8192
-            || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
-            || string.IsNullOrWhiteSpace(uri.Host)
-            || !string.IsNullOrEmpty(uri.UserInfo))
+        if (!RadioSettings.TryNormalizeStationUrl(url, out string source))
         {
             _status = "Укажи прямую ссылку HTTP или HTTPS без данных входа";
             Notify();
             return false;
         }
-
-        string source = uri.AbsoluteUri;
+        int count = 0;
         foreach (var existing in _tracks)
         {
-            if (existing.IsStream && string.Equals(existing.Source, source, StringComparison.Ordinal))
+            if (!existing.IsStream) continue;
+            count++;
+            if (string.Equals(existing.Source, source, StringComparison.Ordinal))
             {
                 if (!_playing) _status = "Эта станция уже добавлена";
                 Notify();
                 return false;
             }
         }
+        if (count >= MaxStations)
+        {
+            if (!_playing) _status = "Лимит радиостанций: 100";
+            Notify();
+            return false;
+        }
 
-        string name = string.IsNullOrWhiteSpace(title) ? uri.Host : title.Trim();
-        if (name.Length > 180) name = name[..180];
-        _tracks.Add(new RadioTrack(name, source, true));
+        var uri = new Uri(source, UriKind.Absolute);
+        _tracks.Add(new RadioTrack(StationTitle(title, uri.Host), source, true));
         if (_currentIndex < 0) _currentIndex = 0;
         if (!_playing) _status = "Станция добавлена · нажми Play для подключения";
         Notify();
         return true;
     }
 
+    /// <summary>Remove playlist metadata only; never delete or otherwise change the source file.</summary>
+    public bool RemoveAt(int index)
+    {
+        if (_disposed || index < 0 || index >= _tracks.Count) return false;
+        bool removingCurrent = index == _currentIndex;
+        if (removingCurrent) ReleasePlayer();
+        _tracks.RemoveAt(index);
+
+        if (_tracks.Count == 0)
+        {
+            _currentIndex = -1;
+            _status = "Плейлист пуст · добавь музыку";
+        }
+        else if (removingCurrent)
+        {
+            _currentIndex = Math.Min(index, _tracks.Count - 1);
+            _status = "Готово к воспроизведению";
+        }
+        else if (index < _currentIndex)
+        {
+            _currentIndex--;
+        }
+
+        Notify();
+        return true;
+    }
+
+    /// <summary>Move a source to its final playlist index without reopening or interrupting playback.</summary>
+    public bool Move(int from, int to)
+    {
+        if (_disposed || from < 0 || to < 0 || from >= _tracks.Count || to >= _tracks.Count ||
+            from == to) return false;
+
+        var track = _tracks[from];
+        _tracks.RemoveAt(from);
+        _tracks.Insert(to, track);
+
+        // Index changes only; the active RadioTrack and MediaPlayer stay associated
+        // with each other, even when moving the currently playing or paused track.
+        if (_currentIndex == from) _currentIndex = to;
+        else if (from < _currentIndex && to >= _currentIndex) _currentIndex--;
+        else if (from > _currentIndex && to <= _currentIndex) _currentIndex++;
+
+        Notify();
+        return true;
+    }
     /// <summary>Selects a playlist row. play:false is inert even for remote streams.</summary>
     public void Select(int index, bool play = true)
     {
@@ -375,17 +496,33 @@ public sealed class AudioController : IDisposable
         catch (Exception ex) when (IsPlaybackFailure(ex)) { }
     }
 
+    private static string LocalTitle(string path)
+    {
+        string title = Path.GetFileNameWithoutExtension(path);
+        return string.IsNullOrWhiteSpace(title) ? Path.GetFileName(path) : title;
+    }
+
+    private static string StationTitle(string? title, string fallback)
+    {
+        var name = string.IsNullOrWhiteSpace(title)
+            ? fallback : new string(title.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (string.IsNullOrWhiteSpace(name)) name = fallback;
+        if (name.Length > MaxTitleLength)
+        {
+            name = name[..MaxTitleLength];
+            if (char.IsHighSurrogate(name[^1])) name = name[..^1];
+        }
+        return name;
+    }
+
+    // Only explicit AddFiles and PlaySelected call this I/O validation.
+    // RestorePlaylist deliberately uses the syntactic normalizer directly instead.
     private static bool TryLocalFile(string? candidate, out string normalized)
     {
         normalized = "";
-        if (string.IsNullOrWhiteSpace(candidate)) return false;
+        if (!RadioSettings.TryNormalizeLocalFile(candidate, out var path)) return false;
         try
         {
-            if (!Path.IsPathFullyQualified(candidate)) return false;
-            var path = Path.GetFullPath(candidate);
-            // Do not probe a UNC/network path while restoring local playlists.
-            if (path.Length < 4 || !char.IsAsciiLetter(path[0]) || path[1] != ':'
-                || (path[2] != '\\' && path[2] != '/')) return false;
             if (!File.Exists(path)) return false;
             normalized = path;
             return true;
@@ -396,7 +533,6 @@ public sealed class AudioController : IDisposable
             return false;
         }
     }
-
     private static string Opening(RadioTrack track) => track.IsStream
         ? "Подключение к станции…" : "Открытие файла…";
     private static string NowPlaying(RadioTrack track) => track.IsStream

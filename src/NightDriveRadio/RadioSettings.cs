@@ -16,6 +16,7 @@ public sealed class RadioSettings
     private const int MaxLocalFiles = 500;
     private const int MaxStations = 100;
     private const int MaxFavorites = MaxLocalFiles + MaxStations;
+    private const int MaxQueue = MaxLocalFiles + MaxStations;
     private const int MaxPathLength = 1024;
     private const int MaxUrlLength = 2048;
     private const int MaxTitleLength = 120;
@@ -51,6 +52,7 @@ public sealed class RadioSettings
     public List<string> LocalFiles { get; set; } = new();
     public List<StationSetting> Stations { get; set; } = new();
     public HashSet<string> Favorites { get; set; } = new(StringComparer.Ordinal);
+    public List<string> QueueOrder { get; set; } = new();
 
     public static RadioSettings Load()
     {
@@ -166,6 +168,8 @@ public sealed class RadioSettings
                     && property.Value.GetArrayLength() > MaxStations * 8) return null;
                 if (property.Name.Equals("favorites", StringComparison.OrdinalIgnoreCase)
                     && property.Value.GetArrayLength() > MaxFavorites * 8) return null;
+                if (property.Name.Equals("queueOrder", StringComparison.OrdinalIgnoreCase)
+                    && property.Value.GetArrayLength() > MaxQueue * 8) return null;
             }
 
             var settings = document.RootElement.Deserialize<RadioSettings>(Options);
@@ -212,19 +216,40 @@ public sealed class RadioSettings
             result.Stations.Add(new StationSetting(title, uri));
         }
 
-        var favoriteLocal = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Queue/favorite references must resolve to a source that is actually in the
+        // sanitized playlist. Local aliases converge on the first retained path spelling;
+        // normalized URL keys keep their case-sensitive path and query semantics.
+        string? ResolveKnownSource(string? source)
+        {
+            if (TryNormalizeLocalFile(source, out var path)
+                && localByPath.TryGetValue(path, out var existing)) return existing;
+            if (TryNormalizeStationUrl(source, out var url) && stationUrls.Contains(url)) return url;
+            return null;
+        }
+
+        // Old v1 JSON has no queue order: append locals followed by stations. For a
+        // partial/newer order, keep the first occurrence and append missing valid items.
+        var seenQueue = new HashSet<string>(StringComparer.Ordinal);
+        void AddQueued(string source)
+        {
+            if (result.QueueOrder.Count < MaxQueue && seenQueue.Add(source))
+                result.QueueOrder.Add(source);
+        }
+        foreach (var source in input.QueueOrder ?? new List<string>())
+        {
+            if (result.QueueOrder.Count == MaxQueue) break;
+            var known = ResolveKnownSource(source);
+            if (known is not null) AddQueued(known);
+        }
+        foreach (var source in result.LocalFiles) AddQueued(source);
+        foreach (var station in result.Stations) AddQueued(station.Url);
+
+        // A removed source must not leave a dangling favorite behind.
         foreach (var source in input.Favorites ?? new HashSet<string>())
         {
             if (result.Favorites.Count == MaxFavorites) break;
-            if (TryNormalizeLocalFile(source, out var path))
-            {
-                if (favoriteLocal.Add(path))
-                    result.Favorites.Add(localByPath.TryGetValue(path, out var existing) ? existing : path);
-            }
-            else if (TryNormalizeStationUrl(source, out var url))
-            {
-                result.Favorites.Add(url);
-            }
+            var known = ResolveKnownSource(source);
+            if (known is not null) result.Favorites.Add(known);
         }
         return result;
     }
