@@ -4,6 +4,9 @@ using System.IO;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
+using Ellipse=System.Windows.Shapes.Ellipse;
+using Line=System.Windows.Shapes.Line;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Markup;
@@ -16,9 +19,11 @@ namespace NightDriveRadio;
 
 public sealed class MainWindow : Window
 {
-    private static readonly Brush Back=Ink("#09131B"), PanelBrush=Ink("#E9101B24"),
-        Soft=Ink("#E423333D"), Edge=Ink("#3D4D54"), TextInk=Ink("#F0EFEA"),
-        Dim=Ink("#9EAEB5"), Gold=Ink("#F5BA7A"), GoldDark=Ink("#58412C");
+    private static readonly Brush Back=Ink("#0C0D0E"), PanelBrush=Ink("#F318191B"),
+        Soft=Ink("#292A2C"), Edge=Ink("#3B3D40"), TextInk=Ink("#DDDAD3"),
+        Dim=Ink("#9A9B97"), Gold=Ink("#F6AD55"), GoldDark=Ink("#492F19");
+    private static readonly Brush DisplayInk=Ink("#FFB45D"), DisplayDim=Ink("#BD8750");
+    private static readonly FontFamily MonoFace=new("Cascadia Mono, Consolas");
     private sealed record SceneChoice(string Id,string Title,string Asset,string Description,double Precipitation,bool Snow,double Traffic,double GlassBottom,double GlassLeft)
     {
         public bool IsDry=>Id=="dry-ring";
@@ -31,7 +36,7 @@ public sealed class MainWindow : Window
         new("snow-quarter","Зимняя улица","cockpit-snow.png","Тихий снег, холодный город",.35,true,.38,.59,.14)
     };
     private readonly bool _preview;
-    private readonly bool _previewPlaylist;
+    private readonly bool _previewPlaylist; private readonly bool _previewCompact;
     private readonly string? _previewScene;
     private readonly RadioSettings _loaded;
     private readonly AudioController _audio=new();
@@ -63,13 +68,15 @@ public sealed class MainWindow : Window
     private Button _play=null!,_star=null!,_showPlaylist=null!,_rainButton=null!,
         _wiperButton=null!,_ambienceButton=null!,_compactButton=null!,_previous=null!,_next=null!;
     private Slider _seek=null!,_volume=null!,_rainAmount=null!;
+    private RotateTransform _knobAngle=null!;
+    private Border _knobFocus=null!;
     private bool _syncing,_dirty,_compact,_playlistOpen,_restoreMax;
     private int _listCount=-1;
     private double _lastRain=.4,_fullWidth=1280,_fullHeight=790;
 
-    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false)
+    public MainWindow(bool preview=false,string? previewScene=null,bool previewPlaylist=false,bool previewCompact=false)
     {
-        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;
+        _preview=preview;_previewScene=previewScene;_previewPlaylist=preview&&previewPlaylist;_previewCompact=preview&&previewCompact;
         Title="Night Drive Radio · ночной эфир";
         FontFamily=new FontFamily("Segoe UI"); FontSize=13; Foreground=TextInk; Background=Back;
         SnapsToDevicePixels=true; UseLayoutRounding=true;
@@ -101,7 +108,7 @@ public sealed class MainWindow : Window
         BuildContent();
         _audio.Changed+=(_,_)=>RefreshTransport();
         _playlistOpen=_previewPlaylist;
-        ApplyCompact(!preview&&_loaded.Compact,initial:true);
+        ApplyCompact(preview?_previewCompact:_loaded.Compact,initial:true);
         RefreshTransport();
         Loaded+=(_,_)=>{if(!_preview)_clock.Start();};
         Closed+=(_,_)=>{_scenePopup.IsOpen=false;_mixPopup.IsOpen=false;_clock.Stop();_saveTimer.Stop();if(_dirty&&!_preview)SaveSettings(false);_audio.Dispose();_ambience.Dispose();};
@@ -147,34 +154,33 @@ public sealed class MainWindow : Window
 
     private FrameworkElement BuildHeader()
     {
-        var g=new Grid{Margin=new Thickness(22,16,22,0),VerticalAlignment=VerticalAlignment.Top};
+        var g=new Grid{Margin=new Thickness(20,15,20,0),VerticalAlignment=VerticalAlignment.Top};
         g.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         g.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-        var brand=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-        var emblem=new Border{Width=43,Height=43,CornerRadius=new CornerRadius(12),Background=GoldDark,
-            BorderBrush=Ink("#C28D57"),BorderThickness=new Thickness(1),Margin=new Thickness(0,0,10,0),
-            Child=Txt("ND",15,Gold,FontWeights.Bold)};
-        ((TextBlock)emblem.Child).HorizontalAlignment=HorizontalAlignment.Center;
-        ((TextBlock)emblem.Child).VerticalAlignment=VerticalAlignment.Center;brand.Children.Add(emblem);
-        var names=new StackPanel{VerticalAlignment=VerticalAlignment.Center};names.Children.Add(Txt("NIGHT DRIVE",19,TextInk,FontWeights.Bold));
-        _sceneButton=Btn(_currentScene.Title+" ▾",()=>{if(_preview)return;_mixPopup.IsOpen=false;_scenePopup.IsOpen=true;},"Выбрать одну из трёх локаций");
-        _sceneButton.MinHeight=25;_sceneButton.Padding=new Thickness(8,3,8,3);_sceneButton.FontSize=11;
-        _sceneButton.HorizontalAlignment=HorizontalAlignment.Left;_sceneButton.Margin=new Thickness(0,3,0,0);
-        _brandSub=_sceneButton;names.Children.Add(_brandSub);brand.Children.Add(names);g.Children.Add(brand);
-        _scenePopup=BuildScenePopup();
+        // Small, composed brand signature. The cockpit is the hero, not a row of bubbles.
+        var brand=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+        var name=new StackPanel{Orientation=Orientation.Horizontal};
+        name.Children.Add(new Border{Width=3,Height=20,Background=Gold,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,9,0)});
+        name.Children.Add(Txt("NIGHT DRIVE",19,TextInk,FontWeights.SemiBold));
+        var radio=Mono(" / RADIO",10,DisplayDim);radio.VerticalAlignment=VerticalAlignment.Bottom;radio.Margin=new Thickness(2,0,0,4);name.Children.Add(radio);
+        brand.Children.Add(name);g.Children.Add(brand);
 
         var actions=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-        _mixButton=Btn("Погода / звук ▾",()=>{if(_preview)return;_scenePopup.IsOpen=false;_mixPopup.IsOpen=true;},"Осадки, дворники и независимый микшер окружения");
+        _sceneButton=Btn(_currentScene.Title+" ▾",()=>{if(_preview)return;_mixPopup.IsOpen=false;_scenePopup.IsOpen=true;},"Выбрать ночной маршрут");
+        _sceneButton.Padding=new Thickness(9,4,9,4);_sceneButton.Margin=new Thickness(0,0,5,0);
+        _brandSub=_sceneButton;actions.Children.Add(_brandSub);
+        _scenePopup=BuildScenePopup();
+        _mixButton=Btn("Атмосфера ▾",()=>{if(_preview)return;_scenePopup.IsOpen=false;_mixPopup.IsOpen=true;},"Осадки, дворники и микшер окружения");
         _mixButton.Margin=new Thickness(0,0,5,0);actions.Children.Add(_mixButton);
         _mixPopup=BuildMixPopup();
-        _ambienceButton=Btn("Звук окружения",()=>{if(_preview)return;ApplySoundMix();_ambience.Enabled=!_ambience.Enabled;RefreshTransport();},
+        _ambienceButton=Btn("Фон · выкл.",()=>{if(_preview)return;ApplySoundMix();_ambience.Enabled=!_ambience.Enabled;RefreshTransport();},
             "Оригинальные атмосферные петли · независимо от громкости музыки");
         _ambienceButton.Margin=new Thickness(0,0,5,0);actions.Children.Add(_ambienceButton);
-        var timeBox=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(7,0,9,0)};
-        _time=Txt("",20,TextInk,FontWeights.SemiBold);_time.HorizontalAlignment=HorizontalAlignment.Right;timeBox.Children.Add(_time);
-        var local=Txt("МЕСТНОЕ ВРЕМЯ",9,Dim,FontWeights.SemiBold);local.HorizontalAlignment=HorizontalAlignment.Right;timeBox.Children.Add(local);actions.Children.Add(timeBox);
+        actions.Children.Add(new Border{Width=1,Height=20,Background=Edge,Margin=new Thickness(4,0,8,0)});
+        _time=Mono("",14,Gold);_time.VerticalAlignment=VerticalAlignment.Center;_time.Margin=new Thickness(0,0,9,0);
+        _time.ToolTip="Местное время";actions.Children.Add(_time);
         _compactButton=Btn("Компактно",()=>ApplyCompact(!_compact),"Переключить компактный режим");actions.Children.Add(_compactButton);
-        var card=Card(actions,new Thickness(8,6,8,6));Grid.SetColumn(card,1);g.Children.Add(card);return g;
+        var frame=Card(actions,new Thickness(5),3);Grid.SetColumn(frame,1);g.Children.Add(frame);return g;
     }
 
     private Popup BuildScenePopup()
@@ -220,51 +226,148 @@ public sealed class MainWindow : Window
     {
         PlacementTarget=target,Placement=PlacementMode.Bottom,VerticalOffset=6,
         StaysOpen=false,AllowsTransparency=true,PopupAnimation=PopupAnimation.Fade,
-        Child=Card(child,new Thickness(13),11)
+        Child=Card(child,new Thickness(13),3)
     };
 
     private FrameworkElement BuildDock()
     {
         var outer=new StackPanel{VerticalAlignment=VerticalAlignment.Bottom,HorizontalAlignment=HorizontalAlignment.Stretch,
-            MaxWidth=1120,Margin=new Thickness(22,0,22,20)};
-        var content=new StackPanel();var upper=new Grid();
-        upper.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-        upper.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-        var track=new Grid();track.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});track.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
-        var icon=new Border{Width=51,Height=51,Background=Gradient("#493626","#2B2930",135),CornerRadius=new CornerRadius(10),
-            BorderBrush=Ink("#8F6B4C"),BorderThickness=new Thickness(1),Margin=new Thickness(0,0,12,0),Child=Txt("◎",31,Gold)};
-        ((TextBlock)icon.Child).HorizontalAlignment=HorizontalAlignment.Center;((TextBlock)icon.Child).VerticalAlignment=VerticalAlignment.Center;track.Children.Add(icon);
-        var details=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
-        _current=Txt("",20,TextInk,FontWeights.SemiBold);_current.TextTrimming=TextTrimming.CharacterEllipsis;details.Children.Add(_current);
-        _source=Txt("",11,Dim);_source.TextTrimming=TextTrimming.CharacterEllipsis;_source.Margin=new Thickness(0,3,0,0);details.Children.Add(_source);
-        Grid.SetColumn(details,1);track.Children.Add(details);upper.Children.Add(track);
-        var commands=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(10,0,0,0)};
-        _star=Btn("☆",ToggleFavorite,"Добавить или убрать текущую запись из избранного");_star.MinWidth=38;_star.FontSize=20;_star.Padding=new Thickness(7,4,7,4);commands.Children.Add(_star);
-        var files=Btn("+ Файлы",AddFilesDialog,"Выбрать локальные аудиофайлы");files.Margin=new Thickness(5,0,0,0);commands.Children.Add(files);
-        var station=Btn("+ Станция",AddStationDialog,"Добавить прямую ссылку на интернет-радио");station.Margin=new Thickness(5,0,0,0);commands.Children.Add(station);
-        _showPlaylist=Btn("Список",TogglePlaylist,"Открыть плейлист");_showPlaylist.Margin=new Thickness(5,0,0,0);commands.Children.Add(_showPlaylist);
-        Grid.SetColumn(commands,1);upper.Children.Add(commands);content.Children.Add(upper);
-        content.Children.Add(new Border{Height=1,Background=Edge,Opacity=.7,Margin=new Thickness(0,11,0,11)});
-
-        var controls=new Grid();controls.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});controls.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});controls.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-        var transport=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
-        _previous=Btn("‹",()=>_audio.Previous(),"Предыдущая запись");_previous.MinWidth=37;_previous.Height=40;_previous.FontSize=25;_previous.Padding=new Thickness(3);transport.Children.Add(_previous);
-        _play=Btn("▶",()=>_audio.Toggle(),"Воспроизведение / пауза · Пробел");_play.MinWidth=53;_play.Height=46;_play.FontSize=19;_play.Padding=new Thickness(8,4,8,4);_play.Background=Gold;_play.Foreground=Ink("#1A1A19");_play.BorderBrush=Gold;_play.Margin=new Thickness(7,0,7,0);transport.Children.Add(_play);
-        _next=Btn("›",()=>_audio.Next(),"Следующая запись");_next.MinWidth=37;_next.Height=40;_next.FontSize=25;_next.Padding=new Thickness(3);transport.Children.Add(_next);controls.Children.Add(transport);
-        var progress=new Grid{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(15,0,15,0)};
-        progress.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});progress.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
-        var timeline=new Grid();timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(39)});timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(39)});
-        _elapsed=Txt("0:00",11,Dim);_elapsed.VerticalAlignment=VerticalAlignment.Center;timeline.Children.Add(_elapsed);
-        _seek=SliderControl(0,1,0,"Позиция в записи");_seek.Margin=new Thickness(4,0,4,0);
+            MaxWidth=1020,Margin=new Thickness(18,0,18,14)};
+        var content=new StackPanel();
+        // Recessed amber display. It shows only the player's real state, no simulated EQ.
+        var lcd=new Grid();
+        lcd.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        lcd.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        lcd.RowDefinitions.Add(new RowDefinition{Height=GridLength.Auto});
+        lcd.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        lcd.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        _source=Mono("",10,DisplayDim);
+        _source.TextTrimming=TextTrimming.CharacterEllipsis;lcd.Children.Add(_source);
+        _status=Mono("",10,DisplayDim);_status.TextTrimming=TextTrimming.CharacterEllipsis;
+        _status.MaxWidth=230;_status.HorizontalAlignment=HorizontalAlignment.Right;_status.Margin=new Thickness(10,0,0,0);
+        Grid.SetColumn(_status,1);lcd.Children.Add(_status);
+        _current=Txt("",21,DisplayInk,FontWeights.Normal);_current.FontFamily=new FontFamily("Segoe UI");
+        _current.TextTrimming=TextTrimming.CharacterEllipsis;_current.Margin=new Thickness(0,3,0,3);
+        Grid.SetRow(_current,1);Grid.SetColumnSpan(_current,2);lcd.Children.Add(_current);
+        var timeline=new Grid();
+        timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(54)});
+        timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        timeline.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(65)});
+        _elapsed=Mono("0:00",11,DisplayInk);_elapsed.VerticalAlignment=VerticalAlignment.Center;timeline.Children.Add(_elapsed);
+        _seek=SliderControl(0,1,0,"Позиция в записи");_seek.Margin=new Thickness(2,0,7,0);
         _seek.ValueChanged+=(_,e)=>{if(!_syncing&&!_seek.IsMouseCaptureWithin)_audio.Seek(e.NewValue);};
         _seek.AddHandler(Thumb.DragCompletedEvent,new DragCompletedEventHandler((_,_)=>{if(!_syncing)_audio.Seek(_seek.Value);}));
         _seek.PreviewMouseLeftButtonUp+=(_,_)=>{if(!_syncing)_audio.Seek(_seek.Value);};
-        Grid.SetColumn(_seek,1);timeline.Children.Add(_seek);_duration=Txt("—",11,Dim);_duration.TextAlignment=TextAlignment.Right;_duration.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(_duration,2);timeline.Children.Add(_duration);progress.Children.Add(timeline);
-        _status=Txt("",11,Gold);_status.TextTrimming=TextTrimming.CharacterEllipsis;_status.HorizontalAlignment=HorizontalAlignment.Center;_status.Margin=new Thickness(1,2,1,0);Grid.SetRow(_status,1);progress.Children.Add(_status);Grid.SetColumn(progress,1);controls.Children.Add(progress);
-        var sound=new StackPanel{VerticalAlignment=VerticalAlignment.Center};var volumeLine=new StackPanel{Orientation=Orientation.Horizontal};volumeLine.Children.Add(Txt("Громкость",11,Dim));_volumeText=Txt("",11,Gold,FontWeights.SemiBold);_volumeText.Margin=new Thickness(8,0,0,0);volumeLine.Children.Add(_volumeText);sound.Children.Add(volumeLine);
-        _volume=SliderControl(0,1,_audio.Volume,"Громкость");_volume.Width=118;_volume.Margin=new Thickness(0,4,0,0);_volume.ValueChanged+=(_,e)=>{if(_syncing)return;_audio.Volume=e.NewValue;MarkDirty();};sound.Children.Add(_volume);Grid.SetColumn(sound,2);controls.Children.Add(sound);content.Children.Add(controls);
-        outer.Children.Add(Card(content,new Thickness(17,15,17,14),14));
-        _notice=Txt("",11,Dim);_notice.HorizontalAlignment=HorizontalAlignment.Right;_notice.Margin=new Thickness(4,5,4,0);_notice.Visibility=Visibility.Collapsed;outer.Children.Add(_notice);return outer;
+        Grid.SetColumn(_seek,1);timeline.Children.Add(_seek);
+        _duration=Mono("—",11,DisplayInk);_duration.ToolTip="Оставшееся время";_duration.TextAlignment=TextAlignment.Right;
+        _duration.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(_duration,2);timeline.Children.Add(_duration);
+        Grid.SetRow(timeline,2);Grid.SetColumnSpan(timeline,2);lcd.Children.Add(timeline);
+        content.Children.Add(new Border{Background=Gradient("#18130D","#0C0A08",90),
+            BorderBrush=Ink("#4D3D2D"),BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(2),Padding=new Thickness(13,7,13,6),Child=lcd});
+        var controls=new Grid{Margin=new Thickness(0,8,0,0)};
+        controls.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        controls.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
+        controls.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        var transport=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        _previous=Btn("│◀",()=>_audio.Previous(),"Предыдущая запись");_previous.MinWidth=45;_previous.Height=36;_previous.FontSize=13;_previous.Padding=new Thickness(7,3,7,3);transport.Children.Add(_previous);
+        _play=Btn("▶",()=>_audio.Toggle(),"Воспроизведение / пауза · Пробел");_play.MinWidth=57;_play.Height=36;_play.FontSize=18;_play.Padding=new Thickness(7,3,7,3);
+        _play.Background=GoldDark;_play.Foreground=Gold;_play.BorderBrush=Ink("#825931");_play.Margin=new Thickness(3,0,3,0);transport.Children.Add(_play);
+        _next=Btn("▶│",()=>_audio.Next(),"Следующая запись");_next.MinWidth=45;_next.Height=36;_next.FontSize=13;_next.Padding=new Thickness(7,3,7,3);transport.Children.Add(_next);controls.Children.Add(transport);
+        var commands=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right,
+            VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(5,0,12,0)};
+        _star=Btn("☆",ToggleFavorite,"Добавить или убрать текущую запись из избранного");_star.MinWidth=33;_star.FontSize=17;_star.Padding=new Thickness(5,3,5,3);commands.Children.Add(_star);
+        var files=Btn("+ Файлы",AddFilesDialog,"Выбрать локальные аудиофайлы");files.Margin=new Thickness(3,0,0,0);commands.Children.Add(files);
+        var station=Btn("+ Радио",AddStationDialog,"Добавить прямую ссылку на интернет-радио");station.Margin=new Thickness(3,0,0,0);commands.Children.Add(station);
+        _showPlaylist=Btn("Список",TogglePlaylist,"Открыть плейлист");_showPlaylist.Margin=new Thickness(3,0,0,0);commands.Children.Add(_showPlaylist);
+        Grid.SetColumn(commands,1);controls.Children.Add(commands);
+        var sound=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+        sound.Children.Add(new Border{Width=1,Height=33,Background=Edge,Margin=new Thickness(0,0,10,0)});
+        var readout=new StackPanel{VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,6,0)};
+        var volumeLine=new Grid();volumeLine.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});volumeLine.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+        volumeLine.Children.Add(Mono("VOL",10,Dim));_volumeText=Mono("",11,Gold);Grid.SetColumn(_volumeText,1);volumeLine.Children.Add(_volumeText);readout.Children.Add(volumeLine);
+        _volume=SliderControl(0,1,_audio.Volume,"Громкость музыки · стрелки клавиатуры");_volume.Width=74;_volume.Margin=new Thickness(0,3,0,0);
+        AutomationProperties.SetName(_volume,"Громкость музыки");
+        _volume.ValueChanged+=(_,e)=>{if(_syncing)return;_audio.Volume=e.NewValue;RefreshVolumeDial();MarkDirty();};
+        readout.Children.Add(_volume);sound.Children.Add(readout);sound.Children.Add(BuildVolumeDial());
+        Grid.SetColumn(sound,2);controls.Children.Add(sound);content.Children.Add(controls);
+        // Solid, slightly beveled graphite fascia; no translucent glass or icon tile.
+        var inner=new Border{Background=Gradient("#27282B","#171819",90),BorderBrush=Ink("#464749"),
+            BorderThickness=new Thickness(1,1,1,0),Padding=new Thickness(10,9,10,9),CornerRadius=new CornerRadius(4),Child=content};
+        outer.Children.Add(new Border{Background=Ink("#0A0B0B"),BorderBrush=Ink("#060708"),BorderThickness=new Thickness(2),CornerRadius=new CornerRadius(6),Padding=new Thickness(2),Child=inner});
+        _notice=Txt("",11,Dim);_notice.HorizontalAlignment=HorizontalAlignment.Right;_notice.Margin=new Thickness(4,4,4,0);_notice.Visibility=Visibility.Collapsed;outer.Children.Add(_notice);return outer;
+    }
+
+    private FrameworkElement BuildVolumeDial()
+    {
+        // A genuine rotary control: bevel, grip grooves and one calibrated position index.
+        const double diameter=46,center=23;
+        var dial=new Grid{Width=diameter,Height=diameter,Cursor=Cursors.SizeNS,Focusable=true,
+            ToolTip="Громкость музыки · потяни вверх / вниз, прокрути колесо или используй стрелки"};
+        AutomationProperties.SetName(dial,"Регулятор громкости музыки");
+        AutomationProperties.SetHelpText(dial,"Вверх или вправо увеличить; вниз или влево уменьшить");
+        var shadow=new Ellipse{Width=44,Height=44,Fill=Ink("#08090A"),Margin=new Thickness(0,2,0,0)};
+        dial.Children.Add(shadow);
+        var rim=new Ellipse{Width=43,Height=43,Fill=Gradient("#535456","#1B1C1D",90),Stroke=Ink("#0B0B0C"),StrokeThickness=1};
+        dial.Children.Add(rim);
+        var grooves=new Canvas{Width=diameter,Height=diameter,IsHitTestVisible=false};
+        for(int i=0;i<32;i++)
+        {
+            double a=i*Math.PI/16,dx=Math.Cos(a),dy=Math.Sin(a);
+            grooves.Children.Add(new Line{X1=center+dx*17.9,Y1=center+dy*17.9,
+                X2=center+dx*20.8,Y2=center+dy*20.8,Stroke=i%2==0?Ink("#111213"):Ink("#737578"),
+                Opacity=.65,StrokeThickness=.8});
+        }
+        dial.Children.Add(grooves);
+        dial.Children.Add(new Ellipse{Width=36,Height=36,Fill=Gradient("#3E3F40","#111213",125),Stroke=Ink("#070809"),StrokeThickness=1});
+        var faceBrush=new RadialGradientBrush(Color.FromRgb(55,56,57),Color.FromRgb(29,30,31))
+            {Center=new Point(.38,.31),GradientOrigin=new Point(.3,.24),RadiusX=.72,RadiusY=.72};
+        dial.Children.Add(new Ellipse{Width=30,Height=30,Fill=faceBrush,Stroke=Ink("#555657"),StrokeThickness=.65});
+        var tickLayer=new Grid{Width=diameter,Height=diameter,IsHitTestVisible=false,RenderTransformOrigin=new Point(.5,.5)};
+        _knobAngle=new RotateTransform(-135+270*_audio.Volume);tickLayer.RenderTransform=_knobAngle;
+        tickLayer.Children.Add(new Border{Width=2.7,Height=6.5,Background=Gold,CornerRadius=new CornerRadius(.8),
+            HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Top,Margin=new Thickness(0,5,0,0)});
+        dial.Children.Add(tickLayer);
+        _knobFocus=new Border{BorderBrush=Brushes.Transparent,BorderThickness=new Thickness(1.2),CornerRadius=new CornerRadius(23),IsHitTestVisible=false};
+        dial.Children.Add(_knobFocus);
+        dial.GotKeyboardFocus+=(_,_)=>_knobFocus.BorderBrush=Gold;
+        dial.LostKeyboardFocus+=(_,_)=>_knobFocus.BorderBrush=Brushes.Transparent;
+        Point anchor=new();double original=0;
+        dial.MouseLeftButtonDown+=(_,e)=>
+        {
+            dial.Focus();anchor=e.GetPosition(this);original=_audio.Volume;dial.CaptureMouse();e.Handled=true;
+        };
+        dial.MouseMove+=(_,e)=>
+        {
+            if(!dial.IsMouseCaptured||e.LeftButton!=MouseButtonState.Pressed)return;
+            Point p=e.GetPosition(this);SetDialVolume(original+(anchor.Y-p.Y+p.X-anchor.X)/180.0);e.Handled=true;
+        };
+        dial.MouseLeftButtonUp+=(_,e)=>{if(dial.IsMouseCaptured)dial.ReleaseMouseCapture();e.Handled=true;};
+        dial.MouseWheel+=(_,e)=>{SetDialVolume(_audio.Volume+Math.Sign(e.Delta)*.03);e.Handled=true;};
+        dial.PreviewKeyDown+=(_,e)=>
+        {
+            switch(e.Key)
+            {
+                case Key.Up:case Key.Right:SetDialVolume(_audio.Volume+.02);break;
+                case Key.Down:case Key.Left:SetDialVolume(_audio.Volume-.02);break;
+                case Key.Home:SetDialVolume(0);break;
+                case Key.End:SetDialVolume(1);break;
+                default:return;
+            }
+            e.Handled=true;
+        };
+        return dial;
+    }
+
+    private void SetDialVolume(double value)
+    {
+        if(_preview||!double.IsFinite(value))return;
+        // The native Slider remains the shared value and keyboard-accessible UIA range.
+        _volume.Value=Math.Clamp(value,0,1);
+    }
+    private void RefreshVolumeDial()
+    {
+        if(_knobAngle is not null)_knobAngle.Angle=-135+270*_audio.Volume;
+        if(_volumeText is not null)_volumeText.Text=$"{_audio.Volume*100:0}%";
     }
 
     private FrameworkElement BuildPlaylist()
@@ -278,8 +381,8 @@ public sealed class MainWindow : Window
         var head=new Grid{Margin=new Thickness(0,0,0,11)};
         head.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
         head.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-        var heading=new StackPanel();heading.Children.Add(Txt("ПЛЕЙЛИСТ",11,Gold,FontWeights.Bold));
-        _playlistCount=Txt("",12,Dim);_playlistCount.Margin=new Thickness(0,4,0,0);heading.Children.Add(_playlistCount);head.Children.Add(heading);
+        var heading=new StackPanel();heading.Children.Add(Txt("Медиатека",18,TextInk,FontWeights.SemiBold));
+        _playlistCount=Mono("",10,DisplayDim);_playlistCount.Margin=new Thickness(0,3,0,0);heading.Children.Add(_playlistCount);head.Children.Add(heading);
         var headActions=new StackPanel{Orientation=Orientation.Horizontal};
         var folder=Btn("+ Папка",AddFolderDialog,"Импортировать только аудио из выбранной папки, без подпапок");
         folder.Margin=new Thickness(0,0,5,0);headActions.Children.Add(folder);
@@ -336,10 +439,10 @@ public sealed class MainWindow : Window
         Grid.SetRow(footer,3);body.Children.Add(footer);
         _searchBox.TextChanged+=(_,_)=>{_searchHint.Visibility=string.IsNullOrEmpty(_searchBox.Text)?Visibility.Visible:Visibility.Collapsed;InvalidateQueue();};
 
-        var card=Card(body,new Thickness(13),13);card.Width=328;card.Height=430;
+        var card=Card(body,new Thickness(12),3);card.Width=344;card.Height=440;
         card.VerticalAlignment=VerticalAlignment.Bottom;card.HorizontalAlignment=HorizontalAlignment.Right;
-        card.Margin=new Thickness(0,0,23,194);card.Visibility=Visibility.Collapsed;
-        _root.SizeChanged+=(_,e)=>{card.Height=Math.Clamp(e.NewSize.Height-222,218,430);};
+        card.Margin=new Thickness(0,0,20,174);card.Visibility=Visibility.Collapsed;
+        _root.SizeChanged+=(_,e)=>{card.Height=Math.Clamp(e.NewSize.Height-238,218,440);};
         return card;
     }
 
@@ -352,17 +455,17 @@ public sealed class MainWindow : Window
         {
             _time.Text=DateTime.Now.ToString("HH:mm");
             var item=_audio.Current;
-            _current.Text=item is null?"Твоя музыка":DisplayTitle(item);
-            _source.Text=item is null?"Локальные записи / свои станции":item.IsStream?"ИНТЕРНЕТ-РАДИО · твоя станция":_previewPlaylist?"СОБСТВЕННЫЙ ТЕСТОВЫЙ ФОН":"ЛОКАЛЬНАЯ ЗАПИСЬ";
-            _status.Text=_audio.Status;_status.Foreground=_audio.IsPlaying?Gold:Dim;
+            _current.Text=item is null?"Добавить музыку или радио":DisplayTitle(item);
+            _source.Text=item is null?"SOURCE / —":item.IsStream?"SOURCE / NET RADIO":_previewPlaylist?"SOURCE / TEST AUDIO":"SOURCE / LOCAL";
+            _status.Text=_audio.Status.ToUpperInvariant();_status.Foreground=_audio.IsPlaying?DisplayInk:DisplayDim;
             _play.Content=_audio.IsPlaying?"Ⅱ":"▶";_play.IsEnabled=_previous.IsEnabled=_next.IsEnabled=_audio.Tracks.Count>0;
             _star.IsEnabled=item is not null;bool favorite=item is not null&&IsFavorite(item);_star.Content=favorite?"★":"☆";Active(_star,favorite);
             var duration=_audio.Duration;var position=_audio.Position;bool canSeek=item?.IsStream==false&&duration>TimeSpan.Zero;
             _seek.IsEnabled=canSeek;if(!_seek.IsMouseCaptureWithin)_seek.Value=canSeek?Math.Clamp(position.TotalSeconds/duration.TotalSeconds,0,1):0;
-            _elapsed.Text=item?.IsStream==true?(_audio.IsPlaying&&_audio.Status=="Станция в эфире"?"LIVE":"—"):ClockText(position);_duration.Text=canSeek?ClockText(duration):"—";
-            if(!_volume.IsMouseCaptureWithin)_volume.Value=_audio.Volume;_volumeText.Text=$"{_audio.Volume*100:0}%";
+            _elapsed.Text=item?.IsStream==true?(_audio.IsPlaying&&_audio.Status=="Станция в эфире"?"LIVE":"—"):ClockText(position);_duration.Text=canSeek?"−"+ClockText(duration>position?duration-position:TimeSpan.Zero):"—";
+            if(!_volume.IsMouseCaptureWithin)_volume.Value=_audio.Volume;RefreshVolumeDial();
             RefreshAtmosphere();
-            Active(_ambienceButton,_ambience.Enabled);_ambienceButton.Content=_ambience.Enabled?"Звук вкл.":"Звук окружения";
+            Active(_ambienceButton,_ambience.Enabled);_ambienceButton.Content=_ambience.Enabled?"Фон · вкл.":"Фон · выкл.";
             Active(_showPlaylist,_playlistOpen);_compactButton.Content=_compact?"Развернуть":"Компактно";RefreshTracks();
         }
         finally{_syncing=false;}
@@ -408,9 +511,9 @@ public sealed class MainWindow : Window
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(1,GridUnitType.Star)});
                 row.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
-                var code=Txt($"{i+1:00}",10,Dim,FontWeights.SemiBold);code.Margin=new Thickness(0,0,9,0);code.VerticalAlignment=VerticalAlignment.Center;row.Children.Add(code);
-                var detail=new StackPanel();var title=Txt(titleText,13,TextInk,FontWeights.SemiBold);title.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(title);
-                var state=Txt(t.IsStream?"СТАНЦИЯ":"ФАЙЛ",9,Dim,FontWeights.SemiBold);state.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(state);
+                var code=Mono($"{i+1:00}",10,Dim);code.Width=26;code.Margin=new Thickness(0,0,6,0);code.VerticalAlignment=VerticalAlignment.Center;row.Children.Add(code);
+                var detail=new StackPanel();var title=Txt(titleText,13,TextInk,FontWeights.Normal);title.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(title);
+                var state=Mono(t.IsStream?"СТАНЦИЯ":"ФАЙЛ",9,Dim);state.TextTrimming=TextTrimming.CharacterEllipsis;detail.Children.Add(state);
                 Grid.SetColumn(detail,1);row.Children.Add(detail);
                 if(favorite){var star=Txt("★",13,Gold);star.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(star,2);row.Children.Add(star);}
                 _queueStates.Add((key,state));
@@ -636,7 +739,7 @@ public sealed class MainWindow : Window
     }
     private void ApplyCompact(bool compact,bool initial=false)
     {
-        if(_preview)compact=false;if(!initial&&_compact==compact)return;
+        if(_preview)compact=_previewCompact;if(!initial&&_compact==compact)return;
         if(compact)
         {
             if(!initial){_restoreMax=WindowState==WindowState.Maximized;var restored=RestoreBounds;_fullWidth=restored.Width>800?restored.Width:Math.Max(800,Width);_fullHeight=restored.Height>480?restored.Height:Math.Max(480,Height);WindowState=WindowState.Normal;}
@@ -646,7 +749,7 @@ public sealed class MainWindow : Window
         _compact=compact;_scene.Visibility=compact?Visibility.Collapsed:Visibility.Visible;_rain.MotionEnabled=!compact&&!_preview;
         _brandSub.Visibility=compact?Visibility.Collapsed:Visibility.Visible;
         _scenePopup.IsOpen=false;_mixPopup.IsOpen=false;
-        _root.Background=compact?Gradient("#172732","#0A131B",135):Back;
+        _root.Background=compact?Gradient("#252628","#101112",90):Back;
         RefreshPlaylistVisibility();if(!initial)MarkDirty();RefreshTransport();
     }
 
@@ -694,26 +797,27 @@ public sealed class MainWindow : Window
     private Button Btn(string label,Action action,string? tooltip=null){var b=new Button{Content=label,Style=_buttonStyle,ToolTip=tooltip};b.Click+=(_,_)=>action();return b;}
     private Slider SliderControl(double min,double max,double value,string tip)=>new(){Style=_sliderStyle,Minimum=min,Maximum=max,Value=Math.Clamp(value,min,max),SmallChange=(max-min)/50,LargeChange=(max-min)/10,IsMoveToPointEnabled=true,ToolTip=tip,VerticalAlignment=VerticalAlignment.Center};
     private static TextBlock Txt(string text,double size,Brush ink,FontWeight? weight=null)=>new(){Text=text,FontSize=size,Foreground=ink,FontWeight=weight??FontWeights.Normal};
-    private static Border Card(UIElement child,Thickness padding,double radius=11)=>new(){Background=PanelBrush,BorderBrush=Edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(radius),Padding=padding,Child=child};
+    private static TextBlock Mono(string text,double size,Brush ink)=>new(){Text=text,FontSize=size,Foreground=ink,FontFamily=MonoFace,FontWeight=FontWeights.Normal};
+    private static Border Card(UIElement child,Thickness padding,double radius=3)=>new(){Background=PanelBrush,BorderBrush=Edge,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(radius),Padding=padding,Child=child};
     private static void Active(Button button,bool active){button.Background=active?GoldDark:Soft;button.Foreground=active?Gold:TextInk;}
 
     private static Style MakeButtonStyle()=>(Style)XamlReader.Parse("""
         <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type Button}">
-          <Setter Property="Background" Value="#E423333D"/><Setter Property="Foreground" Value="#FFF0EFEA"/>
-          <Setter Property="BorderBrush" Value="#FF3D4D54"/><Setter Property="BorderThickness" Value="1"/>
-          <Setter Property="Padding" Value="10,6"/><Setter Property="MinHeight" Value="32"/>
+          <Setter Property="Background" Value="#FF292A2C"/><Setter Property="Foreground" Value="#FFDDDAD3"/>
+          <Setter Property="BorderBrush" Value="#FF3B3D40"/><Setter Property="BorderThickness" Value="1"/>
+          <Setter Property="Padding" Value="9,5"/><Setter Property="MinHeight" Value="30"/>
           <Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/>
           <Setter Property="Cursor" Value="Hand"/>
           <Setter Property="Template"><Setter.Value>
             <ControlTemplate TargetType="{x:Type Button}">
               <Border x:Name="Frame" Background="{TemplateBinding Background}"
                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
-                CornerRadius="8" Padding="{TemplateBinding Padding}">
+                CornerRadius="2" Padding="{TemplateBinding Padding}">
                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
               </Border>
               <ControlTemplate.Triggers>
-                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#FFF5BA7A"/></Trigger>
+                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#FFF6AD55"/></Trigger>
                 <Trigger Property="IsPressed" Value="True"><Setter TargetName="Frame" Property="Opacity" Value=".72"/></Trigger>
                 <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Frame" Property="Opacity" Value=".37"/></Trigger>
               </ControlTemplate.Triggers>
@@ -728,18 +832,18 @@ public sealed class MainWindow : Window
           <Setter Property="Template"><Setter.Value>
             <ControlTemplate TargetType="{x:Type Slider}">
               <Grid x:Name="SliderRoot" Background="Transparent">
-                <Border Height="3" Background="#FF43545E" CornerRadius="2" VerticalAlignment="Center"/>
+                <Border Height="3" Background="#FF3B352D" VerticalAlignment="Center"/>
                 <Track x:Name="PART_Track" IsDirectionReversed="{TemplateBinding IsDirectionReversed}" Minimum="{TemplateBinding Minimum}"
                   Maximum="{TemplateBinding Maximum}" Value="{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
                   <Track.DecreaseRepeatButton>
                     <RepeatButton Command="Slider.DecreaseLarge" Focusable="False">
                       <RepeatButton.Template><ControlTemplate TargetType="{x:Type RepeatButton}"><Grid Background="Transparent">
-                        <Border Background="#FFDCA66A" Height="3" CornerRadius="2" VerticalAlignment="Center"/>
+                        <Border Background="#FFCA8B43" Height="3" VerticalAlignment="Center"/>
                       </Grid></ControlTemplate></RepeatButton.Template>
                     </RepeatButton>
                   </Track.DecreaseRepeatButton>
-                  <Track.Thumb><Thumb Width="11" Height="11" VerticalAlignment="Center">
-                    <Thumb.Template><ControlTemplate TargetType="{x:Type Thumb}"><Ellipse Fill="#FFF5BA7A" Stroke="#FFF3DED0" StrokeThickness=".8"/></ControlTemplate></Thumb.Template>
+                  <Track.Thumb><Thumb Width="7" Height="13" VerticalAlignment="Center">
+                    <Thumb.Template><ControlTemplate TargetType="{x:Type Thumb}"><Border Background="#FFF6AD55" BorderBrush="#FFE1C090" BorderThickness="1" CornerRadius="1"/></ControlTemplate></Thumb.Template>
                   </Thumb></Track.Thumb>
                   <Track.IncreaseRepeatButton><RepeatButton Command="Slider.IncreaseLarge" Focusable="False">
                     <RepeatButton.Template><ControlTemplate TargetType="{x:Type RepeatButton}"><Grid Background="Transparent"/></ControlTemplate></RepeatButton.Template>
@@ -754,16 +858,16 @@ public sealed class MainWindow : Window
     private static Style MakeItemStyle()=>(Style)XamlReader.Parse("""
         <Style xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type ListBoxItem}">
-          <Setter Property="Foreground" Value="#FFF0EFEA"/><Setter Property="Padding" Value="8,7"/>
-          <Setter Property="Margin" Value="0,1"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+          <Setter Property="Foreground" Value="#FFDDDAD3"/><Setter Property="Padding" Value="7,6"/>
+          <Setter Property="Margin" Value="0"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/>
           <Setter Property="Template"><Setter.Value>
             <ControlTemplate TargetType="{x:Type ListBoxItem}">
-              <Border x:Name="Row" Background="#00101B24" BorderBrush="Transparent" BorderThickness="1" CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <Border x:Name="Row" Background="#0018191B" BorderBrush="#FF333438" BorderThickness="0,0,0,1" Padding="{TemplateBinding Padding}">
                 <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
               </Border>
               <ControlTemplate.Triggers>
-                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#E425333C"/></Trigger>
-                <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="#FF493829"/><Setter TargetName="Row" Property="BorderBrush" Value="#FF8E6A49"/></Trigger>
+                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Row" Property="Background" Value="#FF292A2C"/></Trigger>
+                <Trigger Property="IsSelected" Value="True"><Setter TargetName="Row" Property="Background" Value="#FF3A2B1D"/><Setter TargetName="Row" Property="BorderBrush" Value="#FF755332"/></Trigger>
               </ControlTemplate.Triggers>
             </ControlTemplate>
           </Setter.Value></Setter>
@@ -773,9 +877,3 @@ public sealed class MainWindow : Window
     private static Brush Ink(string value){var b=new SolidColorBrush((Color)ColorConverter.ConvertFromString(value)!);b.Freeze();return b;}
     private static Brush Gradient(string a,string b,double angle)=>new LinearGradientBrush((Color)ColorConverter.ConvertFromString(a)!,(Color)ColorConverter.ConvertFromString(b)!,angle);
 }
-
-
-
-
-
-

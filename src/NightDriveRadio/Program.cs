@@ -20,10 +20,16 @@ internal static class Program
             string destination;
             string? sceneId = null;
             bool previewPlaylist = false;
+            bool previewCompact = false;
             if (args.Length == 2 && string.Equals(
                     args[0], "--render", StringComparison.OrdinalIgnoreCase))
             {
                 destination = args[1];
+            }
+            else if (args.Length == 2 && string.Equals(args[0], "--render-compact", StringComparison.OrdinalIgnoreCase))
+            {
+                destination = args[1];
+                previewCompact = true;
             }
             else if (args.Length == 2 && string.Equals(args[0], "--render-playlist", StringComparison.OrdinalIgnoreCase))
             {
@@ -42,7 +48,7 @@ internal static class Program
 
             try
             {
-                return RenderPreview(destination, sceneId, previewPlaylist);
+                return RenderPreview(destination, sceneId, previewPlaylist, previewCompact);
             }
             catch (Exception ex)
             {
@@ -59,16 +65,16 @@ internal static class Program
         return app.Run(window);
     }
 
-    private static int RenderPreview(string destination, string? sceneId = null, bool previewPlaylist = false)
+    private static int RenderPreview(string destination, string? sceneId = null, bool previewPlaylist = false, bool previewCompact = false)
     {
-        const int width = 1600;
-        const int height = 900;
+        int width = previewCompact ? 790 : 1600;
+        int height = previewCompact ? 270 : 900;
 
         // A real content render from the same UI, not a reconstruction.
         // Preview mode must remain silent, inert and avoid loading/saving
         // user settings. Its window is never shown or activated.
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        var window = new MainWindow(preview: true, previewScene: sceneId, previewPlaylist: previewPlaylist);
+        var window = new MainWindow(preview: true, previewScene: sceneId, previewPlaylist: previewPlaylist, previewCompact: previewCompact);
         app.MainWindow = window;
 
         if (window.Content is not FrameworkElement content)
@@ -101,6 +107,7 @@ internal static class Program
         return 0;
     }
 }
+
 
 
 
